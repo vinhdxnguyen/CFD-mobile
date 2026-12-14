@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#000000">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="description" content="Interactive 2D lattice Boltzmann flow solver that runs in the browser: place objects, set edge boundary conditions, and see contours and velocity vectors.">
+  <title>Pocket Flow 2D · lattice Boltzmann</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header class="top">
+    <h1>Pocket Flow 2D</h1>
+    <span class="badge" id="st-backend">starting…</span>
+  </header>
+
+  <main class="layout">
+    <section class="viewer">
+      <div class="canvas-wrap">
+        <canvas id="view" aria-label="Flow field"></canvas>
+        <canvas id="ovl" aria-label="Velocity vectors and object markers"></canvas>
+        <div id="overlay" class="overlay" hidden></div>
+      </div>
+      <div class="legend">
+        <span id="legend-min"></span>
+        <canvas id="legend-bar" width="256" height="8"></canvas>
+        <span id="legend-max"></span>
+      </div>
+      <div class="legend-label" id="legend-label"></div>
+
+      <div class="toolbar">
+        <button id="btn-play" type="button" class="primary">Pause</button>
+        <button id="btn-reset" type="button">Reset flow</button>
+        <button id="btn-link" type="button">Copy link</button>
+      </div>
+
+      <dl class="stats">
+        <div><dt>Cd</dt><dd id="st-cd">–</dd></div>
+        <div><dt>Cl (mean ± rms)</dt><dd id="st-cl">–</dd></div>
+        <div><dt>Strouhal St</dt><dd id="st-st">–</dd></div>
+        <div><dt>t·U/L</dt><dd id="st-time">0</dd></div>
+      </dl>
+      <p class="note" id="st-avg"></p>
+      <canvas id="chart" class="chart" aria-label="Drag and lift coefficient history"></canvas>
+
+      <dl class="stats small">
+        <div><dt>τ₀</dt><dd id="st-tau">–</dd></div>
+        <div><dt>Peak inflow Ma</dt><dd id="st-mach">–</dd></div>
+        <div><dt id="st-L-name">L</dt><dd id="st-L">–</dd></div>
+        <div><dt>Speed</dt><dd id="st-speed">–</dd></div>
+      </dl>
+      <ul id="warnings" class="warnings" hidden></ul>
+    </section>
+
+    <section class="panel">
+      <div id="controls"></div>
+      <details class="units-out">
+        <summary>Physical equivalent at the same Re</summary>
+        <dl class="stats small">
+          <div><dt>Inlet speed U</dt><dd id="ph-U">–</dd></div>
+          <div><dt>Cell size Δx</dt><dd id="ph-dx">–</dd></div>
+          <div><dt>Time step Δt</dt><dd id="ph-dt">–</dd></div>
+          <div><dt>Simulated time</dt><dd id="ph-t">–</dd></div>
+        </dl>
+        <p class="note">Set the fluid and reference length L under Physical units. The lattice Mach number is a numerical choice and is not the physical Mach number.</p>
+      </details>
+      <div class="toolbar">
+        <button id="btn-defaults" type="button">Restore defaults</button>
+      </div>
+      <p class="note foot">Approximate 2D D2Q9 lattice Boltzmann model (BGK + Smagorinsky). Good for trends, not for design numbers. See the README for the equations and limits.</p>
+    </section>
+  </main>
+
+  <script src="js/config.js"></script>
+  <script src="js/geometry.js"></script>
+  <script src="js/lbm-cpu.js"></script>
+  <script src="js/lbm-webgpu.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
