@@ -274,7 +274,12 @@ LBM.OVERLAY = {
   markerOther: 'rgba(255,255,255,0.85)', // outlines of shapes that are not selected
   stroke: ['rgba(0,0,0,0.8)', 'rgba(255,255,255,0.95)'], // the stroke being drawn: halo, core
   // Domain edges, coloured by their condition (also the swatches in the Boundary conditions panel).
-  bc: { velocity: '#3fd0dc', pressure: '#ff8a4c', zerograd: '#ffd84a', noslip: '#ffffff' },
+  bc: { velocity: '#3fd0dc', pressure: '#ff8a4c', zerograd: '#ffd84a', noslip: '#ffffff', slip: '#8a94a3', periodic: '#b48cff' },
+  // Set-up view (Sketch, Assign and BCs steps, flow off): the lattice cells as the solver will see them.
+  // Fluid cells grey, cells outside the domain and scene walls black, objects and sketched walls white,
+  // boundary cells in their condition's colour from bc above. RGB 0..255.
+  pre: { fluid: [38, 43, 51], outside: [0, 0, 0], solid: [255, 255, 255] },
+  preLabel: 'rgba(255,255,255,0.7)', // the "flow off" note in the set-up view
   // The selected ring uses the CSS variable --pick.
 };
 /* Colour schemes the user picks from: the map for unsigned (seq) and signed (div) fields. */

@@ -35,20 +35,23 @@ The badge at the top of the page shows which backend and grid are running.
 
 ### Sketching your own case
 
-Under the picture there is a mode switch, **View · Select · Draw**, with **Undo** and **Delete**.
+Under the picture there are four steps, **1 Sketch · 2 Assign · 3 BCs · 4 Solve**, and the buttons **New sketch**, **Undo** and **Delete**. A step shows ✓ once it is done. In steps 1 to 3 the solver is stopped and the picture is a set-up view of the lattice: fluid cells grey, cells outside the domain and scene walls black, objects and sketched walls white, and boundary cells in their condition's colour. Press **Solve** (step 4, or the Solve button) to start the flow from rest. Going back to steps 1 to 3 stops the solver and clears the field and the Cd/Cl history.
 
-- **Draw:** draw one shape per stroke. When you lift your finger, the stroke is fitted and snapped to a shape (see *How strokes are recognised* below). What it becomes depends on the shape:
+- **New sketch** clears the picture (custom scene, no shapes, no domain) and opens step 1. Undo brings the old case back.
+- **1 Sketch:** draw one shape per stroke. When you lift your finger, the stroke is fitted and snapped to a shape (see *How strokes are recognised* below). What it becomes by default depends on the shape:
   - a closed shape that covers at least 30 % of the picture, or touches two of its sides, becomes the **flow domain** (and the scene switches to *Custom sketch*);
   - a smaller closed shape becomes a **solid object**, whose force counts in Cd and Cl;
   - an open stroke (a line or a bent line) becomes a **wall**: solid, drawn white, but its force is not counted.
 
-  A row under the picture then shows **Recognised as** (change a rectangle to an ellipse or a polygon, a line to a polyline, and so on; the same stroke is fitted again) and **Use as** (solid object, wall or flow domain). Lines, bent lines, plates and airfoils can't be a domain, because they don't enclose anything.
-- **Select:** tap a shape to select it, drag it to move it, tap empty space to clear the selection. Tapping near an edge of the sketched domain selects that edge, and the row under the picture then shows its condition. Sizes, angles and other settings of the selected object are under **Sketch and objects**.
+  A row under the picture then shows **Recognised as** (change a rectangle to an ellipse or a polygon, a line to a polyline, and so on; the same stroke is fitted again) and **Use as**. A tap selects a shape.
+- **2 Assign:** tap a shape to select it and set **Use as**: solid obstacle, wall or flow domain. Lines, bent lines, plates and airfoils can't be a domain, because they don't enclose anything. Drag a shape to move it; tap empty space to clear the selection. Sizes, angles and other settings of the selected object are under **Sketch and objects**.
+- **3 BCs:** one chip per domain edge group, coloured by its condition. Tap a chip or tap the edge on the picture, then set its condition. For a preset scene, the four box edges are set under **Boundary conditions**.
+- **4 Solve:** checks a sketched case first. It needs a domain, at least one fixed-velocity edge with a speed above 0, and at least one fixed-pressure or zero-gradient edge. If something is missing, the step that fixes it opens with the reason. Preset scenes bring their own conditions and are not checked. While solving, Run/Pause and Reset flow work as before, and the sliders (Re, inlet speed, object settings) still change the running case live.
 - **Delete** removes the selected object, or the sketched domain (the four box edges and their conditions come back). **Undo** goes back one step, up to 30 steps: drawing, moving, deleting, role and shape changes, edge conditions and other settings that change the case.
 - The preset scenes stay as templates. Pick one, then draw on top of it: drawn objects join the scene's objects, and drawing a domain switches to *Custom sketch* and keeps the objects.
 - The domain lives in the picture's 2.5 H × H frame; anything outside the domain is wall. Domain corners within 0.04 H of the frame are moved onto it.
 
-**Default conditions of a new domain.** The edge (or arc) facing furthest upstream, −x, is a fixed-velocity inlet, the one facing furthest downstream is a fixed-pressure outlet at Cp = 0, and the rest are no-slip walls. Change them under **Boundary conditions**, which lists one entry per domain edge when a domain is sketched, coloured as on the picture in Select and Draw mode: cyan for velocity, orange for pressure, yellow for zero gradient, white for no-slip.
+**Default conditions of a new domain.** The edge (or arc) facing furthest upstream, −x, is a fixed-velocity inlet, the one facing furthest downstream is a fixed-pressure outlet at Cp = 0, and the rest are no-slip walls. Change them under **Boundary conditions**, which lists one entry per domain edge when a domain is sketched, coloured as on the picture in the set-up steps: cyan for velocity, orange for pressure, yellow for zero gradient, white for no-slip.
 
 **Edge groups.** A rectangle or polygon has one condition per straight edge. A circle or ellipse has four arcs, each a quarter of the outline centred on its right, top, left and bottom (in the ellipse's own axes).
 
@@ -119,7 +122,7 @@ Any object can be a **wall** instead of a solid object (Use as, under the pictur
 
 - A sphere has no 2D equivalent. The cylinder is its 2D section, so a "sphere" shows the flow past a cylinder, which sheds differently and has a different Cd from a real sphere.
 - Positions are fractions of the domain (x of its length, y of its height). Sizes are fractions of the height H.
-- Opening the **Sketch and objects** panel switches the picture to Select mode, so you can tap an object to select it and drag it to move it.
+- To tap and drag objects on the picture, use step 2, Assign.
 - Re, Cd, Cl and St use the **first solid object's** length. Cd and Cl are the summed force on all solid objects, divided by ½ρU²L.
 
 ### Boundary conditions

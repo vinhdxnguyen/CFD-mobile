@@ -5,6 +5,12 @@
  * a case), draws velocity vectors and the sketch on an overlay canvas, turns
  * freehand strokes into shapes (sketch.js), keeps an undo stack, and drives
  * whichever solver is active.
+ *
+ * A case goes through four steps, shown under the picture: Sketch (draw shapes),
+ * Assign (say what each shape is), BCs (a condition per domain edge) and Solve.
+ * In the first three the solver is stopped and the picture shows the lattice
+ * cells as the solver will see them; the flow starts from rest when Solve passes
+ * its checks, and going back to a set-up step stops it and clears the field.
  */
 'use strict';
 (function (L) {
@@ -18,8 +24,10 @@
     sel: -1, // selected object
     dom: null, // sketched domain { kind, pts | cx, cy, a, b, ang, bcs }, used by the custom scene
     domPicked: false, domEdge: -1, // domain selected, and which of its edge groups
-    mode: 'view', // picture mode: view, select (pick and drag) or draw (sketch strokes)
-    editing: false, // mode is select or draw: the overlay takes the touches
+    stage: 'solve', // step of the case: sketch, assign, bcs (set-up, flow off) or solve (flow on)
+    mode: 'view', // picture mode from the step: draw (sketch), select (assign, bcs) or view (solve)
+    editing: false, // a set-up step: the overlay takes the touches and shows the cells, the solver is stopped
+    maskImg: null, // canvas with one pixel per cell for the set-up view, rebuilt with the geometry
     stroke: null, // stroke being drawn { id, pts } in units of H
     last: null, // last recognised stroke { fit, raw, obj } (obj: the object made from it, or 'dom')
     undo: [], // snapshots of { p, objs, dom, sel }
@@ -159,10 +167,6 @@
       det.appendChild(sum);
       if (g.id === 'objects') {
         buildObjectPanel(det);
-        det.addEventListener('toggle', function () {
-          if (det.open && S.mode === 'view') setMode('select');
-          else if (!det.open && S.mode === 'select') setMode('view');
-        });
       } else {
         L.PARAMS.filter(function (d) { return d.group === g.id; }).forEach(function (d) {
           if (d.edge) { // edge heading before each edge's controls
@@ -255,7 +259,7 @@
     var note = $('bc-note');
     if (note) {
       note.textContent = dom
-        ? 'These are the edges of the sketched domain. Tap an edge on the picture in Select mode to pick it. Slanted and curved edges are followed by a staircase of cells; fixed velocity points along each edge\'s inward normal. Delete the domain to go back to the four box edges.'
+        ? 'These are the edges of the sketched domain. Pick an edge here, or in the BCs step tap it on the picture. Slanted and curved edges are followed by a staircase of cells; fixed velocity points along each edge\'s inward normal. Delete the domain to go back to the four box edges.'
         : 'Velocity and pressure are fixed by equilibrium populations; zero gradient copies the inner cell. Periodic edges come in pairs: setting one edge periodic sets the opposite edge too.';
     }
     refreshDomainBcs();
@@ -352,6 +356,7 @@
         S.dom = null; S.last = null; S.domPicked = false; S.domEdge = -1;
         S.sel = S.objs.length ? 0 : -1;
         if (S.solver) { rebuildGeometry(); resetFlow(); }
+        if (v === 'custom') { S.sel = -1; setStage('sketch'); }
         break;
       case 'geometry': if (S.solver) { rebuildGeometry(); applySim(); clearHistory(); } break;
       case 'live': if (S.solver) { applySim(); clearHistory(); } break;
@@ -560,29 +565,117 @@
   /* ---------- sketching ---------- */
 
   var SK = L.SKETCH;
-  var MODE_HINT = {
-    view: '',
-    select: 'Tap a shape or a domain edge to select it; drag a shape to move it.',
-    draw: 'Draw one shape per stroke. It snaps to a line, circle, ellipse, rectangle or polygon. A large closed shape becomes the flow domain, a smaller one a solid object, and an open stroke a wall. You can change this below.',
+  var STAGES = ['sketch', 'assign', 'bcs', 'solve'];
+  var STAGE_MODE = { sketch: 'draw', assign: 'select', bcs: 'select', solve: 'view' };
+  var STAGE_HINT = {
+    sketch: 'Draw one shape per stroke; each snaps to a line, circle, ellipse, rectangle or polygon. Draw the flow domain as one large closed shape, then obstacles inside it. The flow is off until you press Solve.',
+    assign: 'Tap a shape, then choose below whether it is a solid obstacle, a wall or the flow domain. Drag a shape to move it.',
+    bcs: 'Tap a domain edge, or pick it below, and set its condition. The case needs an inlet and an outlet.',
+    bcsBox: 'This case uses the four box edges. Set them under Boundary conditions below, then press Solve.',
+    solve: '',
   };
 
+  // Picture mode: what a touch on the picture does.
   function setMode(m) {
     S.mode = m; S.editing = m !== 'view';
     var c = $('ovl');
     c.classList.toggle('editing', S.editing);
     c.classList.toggle('drawing', m === 'draw');
-    ['view', 'select', 'draw'].forEach(function (k) { $('mode-' + k).setAttribute('aria-pressed', k === m ? 'true' : 'false'); });
-    setHint(MODE_HINT[m]);
     S.stroke = null; S.ovlDirty = true;
-    refreshSketchItem();
   }
-  function setHint(t) { var h = $('sketch-hint'); h.textContent = t; h.hidden = !t; }
+
+  /* What stops a sketched case from solving: [{ msg, stage }] (the step that fixes it), empty when ready.
+   * A preset scene brings its own conditions and is not checked. */
+  function caseProblems() {
+    if (S.p.scene !== 'custom') return [];
+    if (!S.dom) {
+      var closed = S.objs.some(function (o) { return CLOSED_TYPES.indexOf(o.type) >= 0; });
+      return [{ stage: closed ? 'assign' : 'sketch', msg: 'There is no flow domain yet. ' + (closed
+        ? 'Tap a closed shape and set Use as to Flow domain boundary, or draw a large closed shape in Sketch.'
+        : 'Draw the domain as one large closed shape.') }];
+    }
+    var inlet = false, outlet = false;
+    S.dom.bcs.forEach(function (bc) {
+      if (bc.type === 'velocity' && bc.u > 0) inlet = true;
+      if (bc.type === 'pressure' || bc.type === 'zerograd') outlet = true;
+    });
+    var out = [];
+    if (!inlet) out.push({ stage: 'bcs', msg: 'No inlet yet: set one domain edge to Fixed velocity with a speed above 0.' });
+    if (!outlet) out.push({ stage: 'bcs', msg: 'No outlet yet: set one domain edge to Fixed pressure or Zero gradient so the flow can leave.' });
+    return out;
+  }
+
+  // Go to a step. Solve runs only when the case passes its checks; otherwise the step that fixes the
+  // first problem opens with the reason. Leaving Solve stops the solver and clears the field.
+  function setStage(st) {
+    if (STAGES.indexOf(st) < 0) return false;
+    if (st === 'solve') {
+      var bad = caseProblems();
+      if (bad.length) {
+        setStage(bad[0].stage);
+        setHint(bad.map(function (b) { return b.msg; }).join(' '), true);
+        return false;
+      }
+    }
+    var was = S.stage;
+    S.stage = st;
+    setMode(STAGE_MODE[st]);
+    if (st === 'solve') {
+      S.sel = -1; S.domPicked = false; S.domEdge = -1; S.last = null;
+      if (S.solver && was !== 'solve') { if (S.geoDirty) objectsChanged(); rebuildGeometry(); resetFlow(); }
+      S.running = true;
+    } else {
+      if (was === 'solve') { S.running = false; if (S.solver) resetFlow(); }
+      if (st === 'bcs') {
+        S.sel = -1; S.last = null;
+        if (domainOn()) { S.domPicked = true; if (S.domEdge < 0) S.domEdge = 0; }
+        else { S.domPicked = false; S.domEdge = -1; var g = $('grp-bc'); if (g) g.open = true; }
+      }
+    }
+    setHint(st === 'bcs' && !domainOn() ? STAGE_HINT.bcsBox : STAGE_HINT[st]);
+    refreshControls();
+    updatePlayButton();
+    updateStats(true);
+    return true;
+  }
+
+  // Start again from an empty picture: custom scene, no shapes, no domain, Sketch step.
+  function newSketch() {
+    pushUndo();
+    S.p.scene = 'custom';
+    S.objs = L.applyScene(S.p, 'custom');
+    S.dom = null; S.last = null; S.sel = -1; S.domPicked = false; S.domEdge = -1;
+    if (S.solver) { rebuildGeometry(); resetFlow(); }
+    setStage('sketch');
+    objectsChanged();
+  }
+
+  function updateSteps() {
+    if (!$('steps')) return;
+    var custom = S.p.scene === 'custom', bad = caseProblems();
+    var done = {
+      sketch: !custom || S.objs.length > 0 || !!S.dom,
+      assign: !custom || !!S.dom,
+      bcs: !custom || (!!S.dom && !bad.length),
+      solve: S.stage === 'solve',
+    };
+    STAGES.forEach(function (k, i) {
+      var b = $('step-' + k);
+      if (k === S.stage) b.setAttribute('aria-current', 'step'); else b.removeAttribute('aria-current');
+      b.classList.toggle('done', done[k]);
+      b.querySelector('.n').textContent = done[k] && k !== S.stage ? '✓' : String(i + 1);
+    });
+  }
+
+  function setHint(t, bad) { var h = $('sketch-hint'); h.textContent = t; h.hidden = !t; h.classList.toggle('bad', !!bad); }
 
   function updateSketchBar() {
     var u = $('btn-undo'), d = $('btn-delete');
     if (!u) return;
+    u.hidden = d.hidden = !S.editing;
     u.disabled = !S.undo.length;
-    d.disabled = !((S.domPicked && S.dom) || (!S.domPicked && S.objs[S.sel]));
+    d.disabled = !((S.domPicked && S.dom && S.stage !== 'bcs') || (!S.domPicked && S.objs[S.sel]));
+    updateSteps();
   }
 
   var SHAPE_LABEL = { line: 'Straight line', polyline: 'Polyline', circle: 'Circle', ellipse: 'Ellipse', rect: 'Rectangle', polygon: 'Polygon' };
@@ -595,6 +688,9 @@
     var shape = makeControl({ key: 'shape', type: 'select', label: 'Recognised as', options: {} }, function (v) { convertLast(v); }, 'k-');
     var role = makeControl({ key: 'role', type: 'select', label: 'Use as', options: ROLE_LABEL }, function (v) { setRole(v); }, 'k-');
     host.appendChild(shape); host.appendChild(role);
+    var chips = document.createElement('div');
+    chips.className = 'edge-chips'; chips.id = 'k-chips';
+    host.appendChild(chips);
     var edge = document.createElement('div');
     edge.id = 'k-edge';
     var h = document.createElement('div');
@@ -606,13 +702,15 @@
     host.appendChild(edge);
   }
 
+  // Under the picture, by step. Sketch and Assign: shape and role of the selection. BCs: a chip per
+  // domain edge group and the condition of the picked one.
   function refreshSketchItem() {
     var host = $('sketch-item');
     if (!host) return;
-    var o = S.domPicked ? null : S.objs[S.sel], dom = S.domPicked && domainOn();
-    host.hidden = !S.editing || !(o || dom);
+    var o = S.domPicked ? null : S.objs[S.sel], dom = S.domPicked && domainOn(), bcs = S.stage === 'bcs';
+    host.hidden = !S.editing || (bcs ? !domainOn() : !(o || dom));
     if (host.hidden) return;
-    var lastHere = S.last && (dom ? S.last.obj === 'dom' : S.last.obj === o);
+    var lastHere = !bcs && S.last && (dom ? S.last.obj === 'dom' : S.last.obj === o);
     var shapeRow = $('k-row-shape'), sel = $('k-in-shape');
     shapeRow.hidden = !lastHere;
     if (lastHere) {
@@ -621,10 +719,28 @@
       if (sel.innerHTML !== html) sel.innerHTML = html;
       sel.value = S.last.fit.kind;
     }
-    var role = dom ? 'domain' : o.wall ? 'wall' : 'solid', rs = $('k-in-role');
-    rs.value = role;
-    rs.querySelector('option[value="domain"]').disabled = !dom && CLOSED_TYPES.indexOf(o.type) < 0;
-    var showEdge = dom && S.domEdge >= 0 && S.dom.bcs[S.domEdge];
+    $('k-row-role').hidden = bcs;
+    if (!bcs) {
+      var role = dom ? 'domain' : o.wall ? 'wall' : 'solid', rs = $('k-in-role');
+      rs.value = role;
+      rs.querySelector('option[value="domain"]').disabled = !dom && CLOSED_TYPES.indexOf(o.type) < 0;
+    }
+    var chips = $('k-chips');
+    chips.hidden = !bcs;
+    if (bcs) {
+      var groups = L.domainOutline(S.dom).groups, ch = '';
+      groups.forEach(function (gr, g) {
+        ch += '<button type="button" class="chip' + (g === S.domEdge ? ' on' : '') + '" data-g="' + g + '">' +
+          '<span class="swatch" style="background:' + L.OVERLAY.bc[S.dom.bcs[g].type] + '"></span>' + gr.name + '</button>';
+      });
+      if (chips.innerHTML !== ch) {
+        chips.innerHTML = ch;
+        Array.prototype.forEach.call(chips.querySelectorAll('.chip'), function (b) {
+          b.addEventListener('click', function () { selectDomain(+b.getAttribute('data-g')); });
+        });
+      }
+    }
+    var showEdge = bcs && dom && S.domEdge >= 0 && S.dom.bcs[S.domEdge];
     $('k-edge').hidden = !showEdge;
     if (showEdge) {
       $('k-edge-head').textContent = L.domainOutline(S.dom).groups[S.domEdge].name;
@@ -756,10 +872,10 @@
   }
 
   /* What is under (X, Y), in units of H: { obj: i } or { dom: true, edge: g } or null. reach in H. */
-  function pickAt(X, Y, reach) {
+  function pickAt(X, Y, reach, edgesOnly) {
     reach = Math.max(reach || 0, SK.pickRadius);
     var best = null, bestD = Infinity;
-    S.objs.forEach(function (o, i) {
+    if (!edgesOnly) S.objs.forEach(function (o, i) {
       var ol = objectOutline(o);
       var d = ol.closed && L.pointInPolygon(X, Y, ol.pts) ? 0 : distToPath(X, Y, ol.pts, ol.closed);
       if (d <= reach && d < bestD) { bestD = d; best = { obj: i }; }
@@ -802,6 +918,36 @@
     ctx.setLineDash([]);
   }
 
+  // One pixel per lattice cell, coloured by what the solver will do there (LBM.OVERLAY.pre and .bc).
+  function buildMaskImage() {
+    var g = S.geo, MK = L.MASK, P = L.OVERLAY.pre, hex = function (h) { return [1, 3, 5].map(function (i) { return parseInt(h.substr(i, 2), 16); }); };
+    var col = {};
+    col[MK.FLUID] = P.fluid; col[MK.WALL] = P.outside; col[MK.OBJECT] = P.solid; col[MK.SKETCH_WALL] = P.solid;
+    col[MK.VELOCITY] = hex(L.OVERLAY.bc.velocity); col[MK.PRESSURE] = hex(L.OVERLAY.bc.pressure); col[MK.ZEROGRAD] = hex(L.OVERLAY.bc.zerograd);
+    var c = S.maskImg || document.createElement('canvas');
+    c.width = g.nx; c.height = g.ny;
+    var cx = c.getContext('2d'), im = cx.createImageData(g.nx, g.ny), d = im.data, low = (1 << MK.DIR_SHIFT) - 1;
+    for (var y = 0; y < g.ny; y++) {
+      for (var x = 0; x < g.nx; x++) {
+        var k = col[g.mask[y * g.nx + x] & low] || P.outside, q = 4 * ((g.ny - 1 - y) * g.nx + x); // row 0 is the bottom
+        d[q] = k[0]; d[q + 1] = k[1]; d[q + 2] = k[2]; d[q + 3] = 255;
+      }
+    }
+    cx.putImageData(im, 0, 0);
+    S.maskImg = c; S.maskFor = g;
+  }
+
+  // Set-up view: the cells, opaque over the (stopped) flow field, and a note that the flow is off.
+  function drawSetup(ctx, o) {
+    if (!S.geo) return;
+    if (S.maskFor !== S.geo) buildMaskImage();
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(S.maskImg, 0, 0, o.w, o.h);
+    ctx.font = '600 12px system-ui, sans-serif';
+    ctx.fillStyle = L.OVERLAY.preLabel;
+    ctx.fillText('Set-up view · flow off · ' + S.nx + ' × ' + S.ny + ' cells', 8, 16);
+  }
+
   function drawOverlay() {
     var s = S.solver;
     var vecOn = S.p.vectors !== 'off' && s && s.grid && s.samples;
@@ -812,7 +958,8 @@
     S.ovlDirty = false;
     if (!s) return;
     var nx = S.nx, ny = S.ny, sx = o.w / nx, sy = o.h / ny;
-    if (vecOn) {
+    if (S.editing) drawSetup(ctx, o);
+    else if (vecOn) {
       S.drawnSamples = s.sampleVersion;
       var g = s.grid, U = S.sp.uIn, sp = g.stride * Math.min(sx, sy), v = s.samples;
       var lenU = M.vectorScale * sp, maxLen = M.vectorMaxLen * sp, minU = M.vectorMinSpeed * U;
@@ -840,13 +987,21 @@
       });
     }
     if (!S.editing) return;
+    if (!domainOn() && S.geo) { // box edges of a preset, coloured by condition
+      S.geo.segs.forEach(function (sg) {
+        var A = M.aspect, a0 = sg.a / (sg.edge === 'B' || sg.edge === 'T' ? nx : ny), a1 = sg.b / (sg.edge === 'B' || sg.edge === 'T' ? nx : ny);
+        var pts = sg.edge === 'L' ? [[0, a0], [0, a1]] : sg.edge === 'R' ? [[A, a0], [A, a1]] : sg.edge === 'B' ? [[a0 * A, 0], [a1 * A, 0]] : sg.edge === 'T' ? [[a0 * A, 1], [a1 * A, 1]] : null;
+        if (pts) strokePath(ctx, o, pts, false, L.OVERLAY.bc[sg.type] || L.OVERLAY.markerOther, 3);
+      });
+    }
     var pick = getComputedStyle(document.documentElement).getPropertyValue('--pick').trim() || '#ff3da8';
     // Domain edges, coloured by condition; the picked edge group is thicker.
     if (domainOn()) {
       var out = L.domainOutline(S.dom), n = out.pts.length;
       for (var e = 0; e < n; e++) {
         var gi = out.edgeGroup[e], on = S.domPicked && (S.domEdge < 0 || S.domEdge === gi);
-        strokePath(ctx, o, [out.pts[e], out.pts[(e + 1) % n]], false, L.OVERLAY.bc[S.dom.bcs[gi].type], on ? 4 : 2, on ? null : [6, 4]);
+        var thick = S.stage === 'bcs' ? S.domEdge === gi : on;
+        strokePath(ctx, o, [out.pts[e], out.pts[(e + 1) % n]], false, L.OVERLAY.bc[S.dom.bcs[gi].type], thick ? 4.5 : 2.5, thick || S.stage === 'bcs' ? null : [6, 4]);
       }
     }
     ctx.font = '600 12px system-ui, sans-serif';
@@ -879,7 +1034,8 @@
       try { c.setPointerCapture(e.pointerId); } catch (err) { /* older browsers */ }
       var pt = pointerPos(e);
       if (S.mode === 'draw') { S.stroke = { id: e.pointerId, pts: [[pt.X, pt.Y]] }; S.ovlDirty = true; return; }
-      var hit = pickAt(pt.X, pt.Y, 22 / pt.r.height);
+      var hit = pickAt(pt.X, pt.Y, 22 / pt.r.height, S.stage === 'bcs');
+      if (S.stage === 'bcs') { if (hit) selectDomain(hit.edge); return; } // BCs: edges only, the pick stays
       if (!hit) { S.sel = -1; S.domPicked = false; S.domEdge = -1; S.ovlDirty = true; refreshControls(); return; }
       if (hit.dom) { selectDomain(hit.edge); return; }
       selectObject(hit.obj);
@@ -964,6 +1120,7 @@
   function rebuildGeometry() {
     S.geo = L.buildGeometry(S.nx, S.ny, S.p, S.objs, S.dom);
     S.solver.setGeometry(S.geo);
+    S.ovlDirty = true;
   }
 
   function updateSampling() {
@@ -1025,7 +1182,7 @@
     if (!s || S.busy) return;
     if (s.lost) { recoverLost(s.lost); return; }
     if (S.geoDirty) objectsChanged();
-    var want = S.running && !S.unstable ? spf() : 0;
+    var want = S.stage === 'solve' && S.running && !S.unstable ? spf() : 0;
     if (want && S.sp.drive < 1) { // start-up ramp
       S.sp.drive = L.rampFactor(S.tStar);
       s.setParams(S.sp);
@@ -1227,9 +1384,10 @@
   }
 
   function updatePlayButton() {
-    var b = $('btn-play');
-    b.textContent = S.running && !S.unstable ? 'Pause' : 'Run';
-    b.setAttribute('aria-pressed', S.running ? 'true' : 'false');
+    var b = $('btn-play'), solving = S.stage === 'solve';
+    b.textContent = !solving ? 'Solve' : S.running && !S.unstable ? 'Pause' : 'Run';
+    b.setAttribute('aria-pressed', solving && S.running ? 'true' : 'false');
+    $('btn-reset').disabled = !solving;
   }
 
   /* ---------- start ---------- */
@@ -1242,12 +1400,14 @@
     if (b) S.p.backend = b;
     buildSketchItem();
     buildControls();
-    setMode($('grp-objects').open ? 'select' : 'view');
     bindOverlay();
-    ['view', 'select', 'draw'].forEach(function (m) { $('mode-' + m).addEventListener('click', function () { setMode(m); }); });
+    STAGES.forEach(function (k) { $('step-' + k).addEventListener('click', function () { setStage(k); }); });
+    setStage(S.p.scene === 'custom' && !S.dom ? 'sketch' : 'solve');
+    $('btn-new').addEventListener('click', newSketch);
     $('btn-undo').addEventListener('click', undo);
     $('btn-delete').addEventListener('click', deleteSelected);
     $('btn-play').addEventListener('click', function () {
+      if (S.stage !== 'solve') { setStage('solve'); return; }
       if (S.unstable) { resetFlow(); S.running = true; } else S.running = !S.running;
       updatePlayButton();
     });
@@ -1256,7 +1416,8 @@
       pushUndo();
       var keep = S.p.backend, d = sceneDefaults(S.p.scene);
       S.p = d.p; S.p.backend = keep; S.objs = d.objs; S.dom = null; S.domPicked = false; S.last = null; S.sel = S.objs.length ? 0 : -1;
-      writeHash(); updateSampling(); createSolver();
+      writeHash(); updateSampling();
+      createSolver().then(function () { setStage(S.p.scene === 'custom' ? 'sketch' : S.stage); });
     });
     $('btn-link').addEventListener('click', function () {
       writeHash();
@@ -1279,10 +1440,12 @@
     removeObject: removeObject,
     select: function (i) { selectObject(i); },
     selectDomain: selectDomain,
-    setMode: setMode,
+    setStage: setStage,
+    newSketch: newSketch,
+    problems: caseProblems,
     undo: undo,
     deleteSelected: deleteSelected,
-    // A stroke in units of H (X 0..aspect, Y 0..1, Y up), as if drawn in Draw mode.
+    // A stroke in units of H (X 0..aspect, Y 0..1, Y up), as if drawn in the Sketch step.
     stroke: function (pts) { finishStroke(pts); },
     convertLast: convertLast,
     setRole: setRole,

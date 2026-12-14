@@ -23,12 +23,14 @@
         <canvas id="ovl" aria-label="Velocity vectors, sketch and object markers"></canvas>
         <div id="overlay" class="overlay" hidden></div>
       </div>
+      <div class="steps" id="steps" role="group" aria-label="Steps of a case">
+        <button id="step-sketch" type="button" data-stage="sketch"><span class="n">1</span>Sketch</button>
+        <button id="step-assign" type="button" data-stage="assign"><span class="n">2</span>Assign</button>
+        <button id="step-bcs" type="button" data-stage="bcs"><span class="n">3</span>BCs</button>
+        <button id="step-solve" type="button" data-stage="solve"><span class="n">4</span>Solve</button>
+      </div>
       <div class="toolbar sketchbar" id="sketchbar">
-        <div class="seg" role="group" aria-label="Picture mode">
-          <button id="mode-view" type="button" aria-pressed="true">View</button>
-          <button id="mode-select" type="button" aria-pressed="false">Select</button>
-          <button id="mode-draw" type="button" aria-pressed="false">Draw</button>
-        </div>
+        <button id="btn-new" type="button">New sketch</button>
         <button id="btn-undo" type="button" disabled>Undo</button>
         <button id="btn-delete" type="button" disabled>Delete</button>
       </div>
