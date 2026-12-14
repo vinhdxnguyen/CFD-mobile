@@ -172,3 +172,17 @@ input[type="checkbox"] { width: 22px; height: 22px; accent-color: var(--accent);
 .chip.on { border-color: var(--pick); color: var(--pick); font-weight: 600; }
 button:disabled { opacity: 0.45; }
 #obj-edit[hidden] { display: none; }
+
+/* Sketch toolbar: mode switch (View, Select, Draw), Undo and Delete under the picture. */
+.sketchbar { align-items: center; margin: 8px 0 4px; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; margin: 0; }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button[aria-pressed="true"] { background: var(--accent); color: #fff; font-weight: 600; }
+.sketch-hint { margin: 0 0 6px; }
+#ovl.drawing { cursor: crosshair; }
+.dom-edge { padding: 6px 0; border-top: 1px solid rgba(255,255,255,0.06); }
+.dom-edge.on .edge-head { color: var(--pick); }
+.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: baseline; }
+.sketch-item { border: 1px solid var(--line); border-radius: 10px; padding: 2px 10px 6px; margin-bottom: 8px; background: var(--panel); }
+.sketch-item[hidden], #k-edge[hidden] { display: none; }

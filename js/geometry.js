@@ -11,6 +11,10 @@
  *   modes  how streaming treats each wall edge [L, R, B, T]: 0 slip, 1 no-slip, 2 periodic
  * A cell is solid when its centre lies inside a shape, so curved surfaces are
  * stair-stepped at the grid resolution.
+ *
+ * With a sketched domain (scene 'custom', see sketch.js) the box edges are not
+ * used: cells outside the outline are wall, and the wall cells that touch the
+ * fluid become boundary cells of the outline edge nearest to them.
  */
 'use strict';
 (function (L) {
@@ -75,6 +79,20 @@
         return function (dx, dy) {
           return loc(dx, dy, function (u, v) { return u >= -d / 2 && u <= d / 2 && Math.abs(v) <= (h * (u + d / 2)) / d; });
         };
+      case 'polygon': // even-odd rule on the sketched outline
+        var pv = (o.pts || []).map(function (q) { return [q[0] * Lc, q[1] * Lc]; });
+        if (pv.length < 3) return null;
+        return function (dx, dy) { return loc(dx, dy, function (u, v) { return L.pointInPolygon(u, v, pv); }); };
+      case 'polyline': // a bent plate: within half the plate thickness of the sketched segments
+        var pl = (o.pts || []).map(function (q) { return [q[0] * Lc, q[1] * Lc]; });
+        var hp = Math.max(M.minThicknessCells, M.plateThickness * Lc) / 2;
+        if (pl.length < 2) return null;
+        return function (dx, dy) {
+          return loc(dx, dy, function (u, v) {
+            for (var j = 0; j + 1 < pl.length; j++) if (L.segDist([u, v], pl[j], pl[j + 1]) <= hp) return true;
+            return false;
+          });
+        };
       case 'naca':
         var af = L.parseNaca(o.naca) || L.parseNaca('0012');
         return function (dx, dy) { return loc(dx, dy, function (u, v) { return L.nacaInside(u / Lc + 0.25, v / Lc, af); }); };
@@ -111,21 +129,29 @@
    * Lcells is the reference length L in cells used for Re, Cd, Cl and St:
    * object 1's length if there is an object, otherwise the scene's reference length.
    */
-  L.buildGeometry = function (nx, ny, p, objs) {
+  L.buildGeometry = function (nx, ny, p, objs, dom) {
     var N = nx * ny, sc = L.SCENES[p.scene];
     var mask = new Uint32Array(N), aux = new Float32Array(3 * N);
     var x, y, c, i, k;
+    if (p.scene !== 'custom') dom = null;
 
-    // 1. Scene walls.
-    var wallFn = sc.structure ? STRUCTURES[sc.structure] : null;
-    if (wallFn) {
+    // 1. Scene walls, or everything outside the sketched domain (and the outermost ring of cells).
+    var wallFn = sc.structure && !dom ? STRUCTURES[sc.structure] : null;
+    var outline = dom ? L.domainOutline(dom) : null, opts = null;
+    if (outline) {
+      opts = outline.pts.map(function (q) { return [q[0] * ny, q[1] * ny]; });
+      for (y = 0; y < ny; y++) for (x = 0; x < nx; x++) {
+        if (x === 0 || y === 0 || x === nx - 1 || y === ny - 1 || !L.pointInPolygon(x + 0.5, y + 0.5, opts)) mask[y * nx + x] = MASK.WALL;
+      }
+    } else if (wallFn) {
       for (y = 0; y < ny; y++) for (x = 0; x < nx; x++) if (wallFn((x + 0.5) / ny, (y + 0.5) / ny)) mask[y * nx + x] = MASK.WALL;
     }
 
     // 2. Objects, kept off the outermost row of cells so the edge conditions stay intact.
-    var solidCount = 0;
+    // Sketched walls (o.wall) are solid but carry no force. In a sketched domain only fluid cells are filled.
+    var solidCount = 0, domWall = outline ? mask.slice() : null;
     objs.forEach(function (o) {
-      var Lc = L.objectCells(o, ny), inside = objectShape(o, Lc);
+      var Lc = L.objectCells(o, ny), inside = objectShape(o, Lc), code = o.wall ? MASK.SKETCH_WALL : MASK.OBJECT;
       if (!inside) return;
       var px = o.x * nx, py = o.y * ny, R = Lc * Math.max(1, o.ar) * 0.8 + 2;
       var x0 = Math.max(1, Math.floor(px - R)), x1 = Math.min(nx - 2, Math.ceil(px + R));
@@ -133,10 +159,13 @@
       for (var yy = y0; yy <= y1; yy++) {
         for (var xx = x0; xx <= x1; xx++) {
           var cc = yy * nx + xx;
-          if (mask[cc] !== MASK.OBJECT && inside(xx + 0.5 - px, yy + 0.5 - py)) { mask[cc] = MASK.OBJECT; solidCount++; }
+          if (domWall && domWall[cc]) continue;
+          if (mask[cc] !== MASK.OBJECT && inside(xx + 0.5 - px, yy + 0.5 - py)) { mask[cc] = code; if (!o.wall) solidCount++; }
         }
       }
     });
+
+    if (outline) return finishDomain(nx, ny, p, objs, dom, outline, opts, mask, aux, domWall, solidCount);
 
     // 3. Edge conditions: open edges become rows of boundary cells, wall edges set a streaming mode.
     var segs = L.edgeSegments(nx, ny, p);
@@ -198,6 +227,18 @@
       });
     }
 
+    var o1 = firstBody(objs);
+    var Lc1 = o1 ? L.objectCells(o1, ny) : Math.max(M.minObjectCells, Math.round(sc.lref * ny));
+    return finish(nx, ny, mask, aux, [modes.L, modes.R, modes.B, modes.T], segs, solidCount, flow, peak,
+      Lc1, o1 ? lrefObjectName(objs, o1) : sc.lrefName, o1);
+  };
+
+  function firstBody(objs) { return objs.filter(function (o) { return !o.wall; })[0] || null; }
+  function lrefObjectName(objs, o1) { return 'object ' + (objs.indexOf(o1) + 1) + ' ' + L.OBJECTS[o1.type].lengthName; }
+
+  // 5. and 6.: force cells, density probe, and the returned record.
+  function finish(nx, ny, mask, aux, modes, segs, solidCount, flow, peak, Lc1, lrefName, o1) {
+    var N = nx * ny, x, y, c, i;
     // 5. Fluid cells next to an object carry the momentum-exchange force.
     var D = L.D2Q9, walls = [];
     if (solidCount) {
@@ -223,16 +264,109 @@
       if (dd < best) { best = dd; probe = c; }
     }
 
-    var o1 = objs[0];
-    var Lc1 = o1 ? L.objectCells(o1, ny) : Math.max(M.minObjectCells, Math.round(sc.lref * ny));
-    k = flow.cps.length ? Math.max.apply(null, flow.cps) - Math.min.apply(null, flow.cps) : 0;
+    var k = flow.cps.length ? Math.max.apply(null, flow.cps) - Math.min.apply(null, flow.cps) : 0;
     flow.driven = flow.inflow || k > 0;
     return {
-      nx: nx, ny: ny, mask: mask, aux: aux, modes: [modes.L, modes.R, modes.B, modes.T], segs: segs,
-      Lcells: Lc1, lrefName: o1 ? 'object 1 ' + L.OBJECTS[o1.type].lengthName : sc.lrefName,
+      nx: nx, ny: ny, mask: mask, aux: aux, modes: modes, segs: segs,
+      Lcells: Lc1, lrefName: lrefName,
       cx0: o1 ? o1.x * nx : 0, cy0: o1 ? o1.y * ny : 0,
       wallCells: new Uint32Array(walls), solidCount: solidCount, hasBody: solidCount > 0,
       peakInflow: Math.max(1, peak), probe: probe, flow: flow,
     };
-  };
+  }
+
+  /*
+   * Boundary cells of a sketched domain. Every wall cell outside the outline that
+   * shares a side with a fluid cell takes the condition of the nearest outline edge:
+   *   no-slip         stays a wall cell (halfway bounce-back, as for any solid)
+   *   velocity        a fixed-velocity cell; u = (set speed) × profile × inward normal of that edge
+   *   pressure        a fixed-pressure cell with the velocity of its inner neighbour
+   *   zero gradient   copies its inner neighbour
+   * The inner neighbour is the fluid side-neighbour whose direction best matches the
+   * edge's inward normal, so slanted and curved edges become a staircase of cells.
+   * The parabolic profile runs along each edge group (by arc length).
+   */
+  function finishDomain(nx, ny, p, objs, dom, outline, opts, mask, aux, domWall, solidCount) {
+    var N = nx * ny, nE = opts.length, x, y, c, j;
+    var eg = outline.edgeGroup, bcs = dom.bcs;
+    // Arc length at the start of each outline edge, in cells.
+    var s0 = [0];
+    for (j = 0; j < nE; j++) {
+      var a = opts[j], b = opts[(j + 1) % nE];
+      s0.push(s0[j] + Math.hypot(b[0] - a[0], b[1] - a[1]));
+    }
+    var nearest = function (px, py) {
+      var best = Infinity, bj = 0, bt = 0;
+      for (var e = 0; e < nE; e++) {
+        var A = opts[e], B = opts[(e + 1) % nE], vx = B[0] - A[0], vy = B[1] - A[1], l2 = vx * vx + vy * vy;
+        var t = l2 > 0 ? Math.max(0, Math.min(1, ((px - A[0]) * vx + (py - A[1]) * vy) / l2)) : 0;
+        var d = Math.hypot(px - A[0] - t * vx, py - A[1] - t * vy);
+        if (d < best) { best = d; bj = e; bt = t; }
+      }
+      return { e: bj, s: s0[bj] + bt * (s0[bj + 1] - s0[bj]) };
+    };
+    var DIRS = [[1, 0, 1], [-1, 0, -1], [0, 1, nx], [0, -1, -nx]]; // inward direction and index offset, by MASK direction code
+    var cand = [];
+    for (y = 0; y < ny; y++) for (x = 0; x < nx; x++) {
+      c = y * nx + x;
+      if (!domWall[c]) continue;
+      var nb = [];
+      for (var d = 0; d < 4; d++) {
+        var xx = x + DIRS[d][0], yy = y + DIRS[d][1];
+        if (xx >= 0 && yy >= 0 && xx < nx && yy < ny && mask[yy * nx + xx] === MASK.FLUID) nb.push(d);
+      }
+      if (!nb.length) continue;
+      var near = nearest(x + 0.5, y + 0.5), g = eg[near.e], bc = bcs[g] || { type: 'noslip' };
+      if (!L.BC_TYPES[bc.type] || !L.BC_TYPES[bc.type].cell) continue; // no-slip: stays a wall cell
+      var A = opts[near.e], B = opts[(near.e + 1) % nE], el = Math.hypot(B[0] - A[0], B[1] - A[1]) || 1;
+      var nin = [-(B[1] - A[1]) / el, (B[0] - A[0]) / el]; // inward normal of a counter-clockwise outline
+      var bestD = nb[0], bestDot = -Infinity;
+      nb.forEach(function (dd) { var dot = DIRS[dd][0] * nin[0] + DIRS[dd][1] * nin[1]; if (dot > bestDot) { bestDot = dot; bestD = dd; } });
+      cand.push({ c: c, g: g, bc: bc, dir: bestD, nin: nin, s: near.s });
+    }
+    // Profile coordinate: position along the run of cells of each edge group, 0..1.
+    var range = {};
+    cand.forEach(function (q) { var r = range[q.g] || (range[q.g] = { lo: Infinity, hi: -Infinity, n: 0 }); r.lo = Math.min(r.lo, q.s); r.hi = Math.max(r.hi, q.s); r.n++; });
+    var peak = 0, flow = { inflow: false, outflow: false, cps: [] }, inletCells = 0, outCells = [];
+    cand.forEach(function (q) {
+      mask[q.c] = L.BC_TYPES[q.bc.type].cell | (q.dir << MASK.DIR_SHIFT);
+      if (q.bc.type === 'velocity') {
+        var r = range[q.g], span = r.hi - r.lo + 1, t = (q.s - r.lo + 0.5) / span;
+        var prof = p.profile === 'parabolic' ? 6 * t * (1 - t) : 1;
+        aux[q.c] = q.bc.u * prof * q.nin[0]; aux[N + q.c] = q.bc.u * prof * q.nin[1];
+        if (q.bc.u > 0) { flow.inflow = true; peak = Math.max(peak, q.bc.u * (p.profile === 'parabolic' ? 1.5 : 1)); inletCells++; }
+      } else {
+        if (q.bc.type === 'pressure') aux[q.c] = q.bc.cp;
+        flow.outflow = true; outCells.push(q.c);
+      }
+    });
+    bcs.forEach(function (bc, g) { if (bc.type === 'pressure' && range[g]) flow.cps.push(bc.cp); });
+
+    // Sponge: τ rises towards the outflow cells over spongeLength × the box length,
+    // at most spongeMaxFraction of the domain's smaller extent.
+    if (p.sponge && outCells.length) {
+      var xs = opts.map(function (q) { return q[0]; }), ys = opts.map(function (q) { return q[1]; });
+      var extent = Math.min(Math.max.apply(null, xs) - Math.min.apply(null, xs), Math.max.apply(null, ys) - Math.min.apply(null, ys));
+      var len = Math.max(2, Math.min(M.spongeLength * nx, M.spongeMaxFraction * extent)), R = Math.ceil(len);
+      outCells.forEach(function (oc) {
+        var ox = oc % nx, oy = (oc - ox) / nx;
+        for (var yy = Math.max(0, oy - R); yy <= Math.min(ny - 1, oy + R); yy++) {
+          for (var xx = Math.max(0, ox - R); xx <= Math.min(nx - 1, ox + R); xx++) {
+            var cc = yy * nx + xx;
+            if (mask[cc] !== MASK.FLUID) continue;
+            var dd = Math.hypot(xx - ox, yy - oy);
+            if (dd < len) aux[2 * N + cc] = Math.max(aux[2 * N + cc], 1 - dd / len);
+          }
+        }
+      });
+    }
+
+    // Reference length: the first solid object, else the width of the velocity inlets, else H.
+    var o1 = firstBody(objs), Lc1, name;
+    if (o1) { Lc1 = L.objectCells(o1, ny); name = lrefObjectName(objs, o1); }
+    else if (inletCells) { Lc1 = Math.max(M.minObjectCells, inletCells); name = 'inlet width'; }
+    else { Lc1 = ny; name = 'domain height H'; }
+    var segs = outline.groups.map(function (gr, g) { return { id: 'D' + g, edge: 'D', type: (bcs[g] || {}).type || 'noslip', name: gr.name }; });
+    return finish(nx, ny, mask, aux, [1, 1, 1, 1], segs, solidCount, flow, peak, Lc1, name, o1);
+  }
 })(window.LBM);

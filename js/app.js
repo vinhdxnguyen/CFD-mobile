@@ -1,8 +1,9 @@
 /*
  * Pocket Flow 2D: user interface, main loop and force post-processing.
- * Builds the controls from LBM.PARAMS and LBM.OBJ_PARAMS, keeps the settings
- * and the object list in the URL hash (so a link reproduces a case), draws
- * velocity vectors and the object picker on an overlay canvas, and drives
+ * Builds the controls from LBM.PARAMS and LBM.OBJ_PARAMS, keeps the settings,
+ * the object list and a sketched domain in the URL hash (so a link reproduces
+ * a case), draws velocity vectors and the sketch on an overlay canvas, turns
+ * freehand strokes into shapes (sketch.js), keeps an undo stack, and drives
  * whichever solver is active.
  */
 'use strict';
@@ -15,7 +16,13 @@
     p: null, // user parameters
     objs: [], // objects in the domain: { type, x, y, size, angle, ar, naca }
     sel: -1, // selected object
-    editing: false, // Objects panel open: taps on the picture place and drag objects
+    dom: null, // sketched domain { kind, pts | cx, cy, a, b, ang, bcs }, used by the custom scene
+    domPicked: false, domEdge: -1, // domain selected, and which of its edge groups
+    mode: 'view', // picture mode: view, select (pick and drag) or draw (sketch strokes)
+    editing: false, // mode is select or draw: the overlay takes the touches
+    stroke: null, // stroke being drawn { id, pts } in units of H
+    last: null, // last recognised stroke { fit, raw, obj } (obj: the object made from it, or 'dom')
+    undo: [], // snapshots of { p, objs, dom, sel }
     geoDirty: false,
     solver: null, geo: null, sp: null, backend: null, nx: 0, ny: 0,
     running: true, busy: false, unstable: null, notice: '',
@@ -33,7 +40,7 @@
     var p = {};
     L.PARAMS.forEach(function (d) { p[d.key] = d.def; });
     var objs = L.applyScene(p, scene || p.scene);
-    return { p: p, objs: objs };
+    return { p: p, objs: objs, dom: null };
   }
 
   function sigRound(v, n) {
@@ -53,12 +60,16 @@
     return undefined;
   }
 
-  /* Objects in the hash: type,x,y,size,angle,ar,naca joined by '_' per object, objects by '*'. */
+  /* Objects in the hash: type,x,y,size,angle,ar,naca joined by '_' per object, objects by '*'.
+   * Sketched objects add 'w' for a wall and their outline points, comma separated. */
   var OBJ_FIELDS = ['x', 'y', 'size', 'angle', 'ar', 'naca'];
   function encodeObjects(objs) {
     if (!objs.length) return 'none';
     return objs.map(function (o) {
-      return [o.type].concat(OBJ_FIELDS.map(function (k) { return k === 'naca' ? o.naca : String(+(+o[k]).toFixed(4)); })).join('_');
+      var a = [o.type].concat(OBJ_FIELDS.map(function (k) { return k === 'naca' ? o.naca : String(+(+o[k]).toFixed(4)); }));
+      if (o.wall || o.pts) a.push(o.wall ? 'w' : '');
+      if (o.pts) a.push([].concat.apply([], o.pts).map(function (v) { return String(+v.toFixed(4)); }).join(','));
+      return a.join('_');
     }).join('*');
   }
   function decodeObjects(s) {
@@ -74,6 +85,15 @@
         var v = coerce(d, raw);
         if (v !== undefined && v !== '') o[d.key] = v;
       });
+      o.wall = a[7] === 'w';
+      if (o.type === 'polygon' || o.type === 'polyline') {
+        var nums = String(a[8] || '').split(',').map(Number), pts = [];
+        for (var j = 0; j + 1 < nums.length && pts.length < L.SKETCH.maxDomainPoints; j += 2) {
+          if (isFinite(nums[j]) && isFinite(nums[j + 1])) pts.push([Math.max(-1, Math.min(1, nums[j])), Math.max(-1, Math.min(1, nums[j + 1]))]);
+        }
+        if (pts.length < (o.type === 'polygon' ? 3 : 2)) return;
+        o.pts = pts;
+      }
       out.push(o);
     });
     return out;
@@ -90,6 +110,7 @@
       if (v !== undefined) base.p[d.key] = v;
     });
     if (q.has('obj')) base.objs = decodeObjects(q.get('obj'));
+    if (scene === 'custom' && q.has('dom')) base.dom = L.decodeDomain(q.get('dom'));
     return base;
   }
 
@@ -103,6 +124,7 @@
     });
     var enc = encodeObjects(S.objs);
     if (enc !== encodeObjects(base.objs)) q.set('obj', enc);
+    if (domainOn()) q.set('dom', L.encodeDomain(S.dom));
     var s = q.toString();
     var h = s ? '#' + s : '';
     if (location.hash === h) return;
@@ -137,7 +159,10 @@
       det.appendChild(sum);
       if (g.id === 'objects') {
         buildObjectPanel(det);
-        det.addEventListener('toggle', function () { setEditing(det.open); });
+        det.addEventListener('toggle', function () {
+          if (det.open && S.mode === 'view') setMode('select');
+          else if (!det.open && S.mode === 'select') setMode('view');
+        });
       } else {
         L.PARAMS.filter(function (d) { return d.group === g.id; }).forEach(function (d) {
           if (d.edge) { // edge heading before each edge's controls
@@ -149,9 +174,11 @@
         });
       }
       if (g.id === 'bc') {
+        var dh = document.createElement('div');
+        dh.id = 'dom-bcs'; dh.hidden = true;
+        det.appendChild(dh);
         var n = document.createElement('p');
-        n.className = 'note';
-        n.textContent = 'Velocity and pressure are fixed by equilibrium populations; zero gradient copies the inner cell. Periodic edges come in pairs: setting one edge periodic sets the opposite edge too.';
+        n.className = 'note'; n.id = 'bc-note';
         det.appendChild(n);
       }
       host.appendChild(det);
@@ -213,10 +240,11 @@
   }
 
   function refreshControls() {
+    var dom = domainOn();
     L.PARAMS.forEach(function (d) {
       setControl(d, S.p[d.key]);
       var row = $('row-' + d.key);
-      if (row) row.hidden = d.when ? !d.when(S.p) : false;
+      if (row) row.hidden = (d.edge && dom) || (d.when ? !d.when(S.p) : false);
       if (d.edge) {
         var h = $('head-' + d.edge);
         h.textContent = L.edgeLabel(d.edge, S.p);
@@ -224,7 +252,79 @@
         row.querySelector('.param-name').textContent = 'Condition';
       }
     });
+    var note = $('bc-note');
+    if (note) {
+      note.textContent = dom
+        ? 'These are the edges of the sketched domain. Tap an edge on the picture in Select mode to pick it. Slanted and curved edges are followed by a staircase of cells; fixed velocity points along each edge\'s inward normal. Delete the domain to go back to the four box edges.'
+        : 'Velocity and pressure are fixed by equilibrium populations; zero gradient copies the inner cell. Periodic edges come in pairs: setting one edge periodic sets the opposite edge too.';
+    }
+    refreshDomainBcs();
     refreshObjectPanel();
+    refreshSketchItem();
+    updateSketchBar();
+  }
+
+  function domainOn() { return S.p.scene === 'custom' && !!S.dom; }
+
+  /* ---------- sketched domain: one condition per edge group ---------- */
+
+  var DOM_BC = [
+    { key: 'type', type: 'select', label: 'Condition', options: lbmPick(['velocity', 'pressure', 'zerograd', 'noslip']) },
+    { key: 'u', type: 'range', label: 'Velocity into the domain / U', min: 0, max: 2, step: 0.05 },
+    { key: 'cp', type: 'range', label: 'Pressure coefficient Cp', min: -2, max: 2, step: 0.05 },
+  ];
+  function lbmPick(keys) { var o = {}; keys.forEach(function (k) { o[k] = L.BC_TYPES[k].label; }); return o; }
+
+  // Controls for edge group g, with ids prefixed by pre.
+  function domainEdgeControls(host, g, pre) {
+    DOM_BC.forEach(function (d) {
+      host.appendChild(makeControl(d, function (v) { setDomainBc(g, d.key, v); }, pre));
+    });
+  }
+  function showDomainEdgeControls(g, pre) {
+    var bc = S.dom.bcs[g];
+    DOM_BC.forEach(function (d) {
+      setControl(d, bc[d.key], pre);
+      $(pre + 'row-' + d.key).hidden = (d.key === 'u' && bc.type !== 'velocity') || (d.key === 'cp' && bc.type !== 'pressure');
+    });
+  }
+
+  function refreshDomainBcs() {
+    var host = $('dom-bcs');
+    if (!host) return;
+    var on = domainOn();
+    host.hidden = !on;
+    if (!on) { if (host.innerHTML) { host.innerHTML = ''; host.removeAttribute('data-key'); } return; }
+    var groups = L.domainOutline(S.dom).groups;
+    var key = groups.map(function (gr) { return gr.name; }).join('|');
+    if (host.getAttribute('data-key') !== key) {
+      host.innerHTML = '';
+      host.setAttribute('data-key', key);
+      groups.forEach(function (gr, g) {
+        var box = document.createElement('div');
+        box.className = 'dom-edge'; box.id = 'dedge-' + g;
+        var h = document.createElement('div');
+        h.className = 'edge-head';
+        h.innerHTML = '<span class="swatch" id="dsw-' + g + '"></span>';
+        h.appendChild(document.createTextNode(gr.name));
+        box.appendChild(h);
+        domainEdgeControls(box, g, 'd' + g + '-');
+        host.appendChild(box);
+      });
+    }
+    groups.forEach(function (gr, g) {
+      showDomainEdgeControls(g, 'd' + g + '-');
+      $('dsw-' + g).style.background = L.OVERLAY.bc[S.dom.bcs[g].type];
+      $('dedge-' + g).classList.toggle('on', S.domPicked && S.domEdge === g);
+    });
+  }
+
+  function setDomainBc(g, key, v) {
+    var bc = S.dom && S.dom.bcs[g];
+    if (!bc || v === undefined || v === bc[key]) { refreshControls(); return; }
+    pushUndo('d' + g + key);
+    bc[key] = v;
+    objectsChanged();
   }
 
   // Changing one edge to periodic makes its partner periodic; leaving periodic
@@ -243,11 +343,13 @@
   function setParam(d, v) {
     if (v === undefined || v === S.p[d.key]) { refreshControls(); return; }
     var old = S.p[d.key];
+    if (['scene', 'geometry', 'live', 'reset'].indexOf(d.apply) >= 0) pushUndo('p' + d.key);
     S.p[d.key] = v;
     if (d.edge && d.key === 'bc' + d.edge) pairPeriodic(d.edge, v, old);
     switch (d.apply) {
       case 'scene':
         S.objs = L.applyScene(S.p, v);
+        S.dom = null; S.last = null; S.domPicked = false; S.domEdge = -1;
         S.sel = S.objs.length ? 0 : -1;
         if (S.solver) { rebuildGeometry(); resetFlow(); }
         break;
@@ -272,6 +374,7 @@
     sel.id = 'obj-type';
     sel.setAttribute('aria-label', 'Object type');
     Object.keys(L.OBJECTS).forEach(function (k) {
+      if (L.OBJECTS[k].sketchOnly) return;
       var o = document.createElement('option');
       o.value = k; o.textContent = L.OBJECTS[k].label;
       sel.appendChild(o);
@@ -305,7 +408,7 @@
 
     var note = document.createElement('p');
     note.className = 'note';
-    note.textContent = 'While this panel is open, tap an object on the flow picture to select it and drag it to move it. Re, Cd, Cl and St use object 1\'s length; Cd and Cl add up the force on all objects. A sphere is shown by its 2D section, a cylinder.';
+    note.textContent = 'Use Draw under the picture to sketch shapes with a finger, and Select to pick and drag them. Re, Cd, Cl and St use the first solid object\'s length; Cd and Cl add up the force on all solid objects (walls carry none). A sphere is shown by its 2D section, a cylinder.';
     det.appendChild(note);
   }
 
@@ -314,20 +417,24 @@
     if (!list) return;
     if (S.sel >= S.objs.length) S.sel = S.objs.length - 1;
     var html = '';
+    if (domainOn()) html += '<button type="button" class="chip' + (S.domPicked ? ' on' : '') + '" data-i="dom">Domain</button>';
     S.objs.forEach(function (o, i) {
       html += '<button type="button" class="chip' + (i === S.sel ? ' on' : '') + '" data-i="' + i + '">' +
-        (i + 1) + ' · ' + L.OBJECTS[o.type].short + '</button>';
+        (i + 1) + ' · ' + L.OBJECTS[o.type].short + (o.wall ? ' (wall)' : '') + '</button>';
     });
-    if (!S.objs.length) html = '<p class="note">No objects. Pick a shape above and press Add.</p>';
+    if (!html) html = '<p class="note">No objects. Pick a shape above and press Add, or draw one on the picture.</p>';
     if (list.innerHTML !== html) {
       list.innerHTML = html;
       Array.prototype.forEach.call(list.querySelectorAll('.chip'), function (b) {
-        b.addEventListener('click', function () { S.sel = +b.getAttribute('data-i'); S.ovlDirty = true; refreshObjectPanel(); });
+        b.addEventListener('click', function () {
+          var v = b.getAttribute('data-i');
+          if (v === 'dom') selectDomain(S.domEdge >= 0 ? S.domEdge : -1); else selectObject(+v);
+        });
       });
     }
     $('obj-add').disabled = S.objs.length >= M.maxObjects;
     $('obj-dup').disabled = S.objs.length >= M.maxObjects;
-    var o = S.objs[S.sel];
+    var o = S.domPicked ? null : S.objs[S.sel];
     $('obj-edit').hidden = !o;
     if (!o) return;
     var def = L.OBJECTS[o.type];
@@ -365,15 +472,17 @@
 
   function addObject(type) {
     if (S.objs.length >= M.maxObjects) return;
+    pushUndo();
     var spot = freeSpot(L.OBJECTS[type].size);
     S.objs.push(L.newObject(type, +spot.x.toFixed(3), +spot.y.toFixed(3)));
-    S.sel = S.objs.length - 1;
+    S.sel = S.objs.length - 1; S.domPicked = false;
     objectsChanged();
   }
 
   function duplicateObject() {
     var o = S.objs[S.sel];
     if (!o || S.objs.length >= M.maxObjects) return;
+    pushUndo();
     var n = JSON.parse(JSON.stringify(o));
     n.y = Math.min(0.95, o.y + Math.max(0.1, o.size * 0.8));
     if (n.y >= 0.95) n.y = Math.max(0.05, o.y - Math.max(0.1, o.size * 0.8));
@@ -384,36 +493,288 @@
 
   function removeObject() {
     if (S.sel < 0) return;
+    pushUndo();
     S.objs.splice(S.sel, 1);
     S.sel = Math.min(S.sel, S.objs.length - 1);
     objectsChanged();
   }
 
+  // Delete: the selected object, or the sketched domain (the box edges come back).
+  function deleteSelected() {
+    if (S.domPicked && S.dom) {
+      pushUndo();
+      S.dom = null; S.domPicked = false; S.domEdge = -1;
+      objectsChanged();
+    } else if (S.sel >= 0 && !S.domPicked) {
+      removeObject();
+      S.sel = -1;
+      refreshControls();
+    }
+  }
+
   function setObjectParam(d, v) {
     var o = S.objs[S.sel];
     if (!o || v === undefined || v === '' || v === o[d.key]) { refreshObjectPanel(); return; }
+    pushUndo('o' + S.sel + d.key);
     o[d.key] = v;
     objectsChanged();
   }
 
-  // Geometry follows the objects; the flow is kept (freed cells start at rest).
+  function selectObject(i) { S.sel = i; S.domPicked = false; S.domEdge = -1; S.ovlDirty = true; refreshControls(); }
+  function selectDomain(g) { S.sel = -1; S.domPicked = true; S.domEdge = g; S.ovlDirty = true; refreshControls(); }
+
+  // Geometry follows the objects and the domain; the flow is kept (freed cells start at rest).
   function objectsChanged(deferred) {
     S.ovlDirty = true;
     if (deferred) { S.geoDirty = true; return; }
     S.geoDirty = false;
     if (S.solver) { rebuildGeometry(); applySim(); clearHistory(); }
-    refreshObjectPanel();
+    refreshControls();
     updateStats(true);
     writeHash();
   }
 
-  /* ---------- overlay: velocity vectors, object picking and dragging ---------- */
+  /* ---------- undo ---------- */
 
-  function setEditing(on) {
-    S.editing = on;
-    $('ovl').classList.toggle('editing', on);
-    S.ovlDirty = true;
+  // A snapshot before each change. Changes with the same tag within a short time (a slider being
+  // dragged) share one snapshot.
+  function pushUndo(tag) {
+    var now = Date.now(), top = S.undo[S.undo.length - 1];
+    if (tag && top && top.tag === tag && now - top.t < 1500) { top.t = now; return; }
+    S.undo.push({ s: JSON.stringify({ p: S.p, objs: S.objs, dom: S.dom, sel: S.sel, domPicked: S.domPicked }), tag: tag || '', t: now });
+    if (S.undo.length > L.SKETCH.undoDepth) S.undo.shift();
+    updateSketchBar();
   }
+
+  function undo() {
+    var u = S.undo.pop();
+    if (!u) return;
+    var st = JSON.parse(u.s), reset = st.p.ny !== S.p.ny || st.p.backend !== S.p.backend;
+    S.p = st.p; S.objs = st.objs; S.dom = st.dom; S.sel = st.sel; S.domPicked = st.domPicked;
+    S.domEdge = -1; S.last = null; S.ovlDirty = true;
+    if (reset) createSolver();
+    else if (S.solver) { rebuildGeometry(); applySim(); clearHistory(); updateSampling(); }
+    refreshControls(); updateLegend(); updateStats(true); writeHash();
+  }
+
+  /* ---------- sketching ---------- */
+
+  var SK = L.SKETCH;
+  var MODE_HINT = {
+    view: '',
+    select: 'Tap a shape or a domain edge to select it; drag a shape to move it.',
+    draw: 'Draw one shape per stroke. It snaps to a line, circle, ellipse, rectangle or polygon. A large closed shape becomes the flow domain, a smaller one a solid object, and an open stroke a wall. You can change this below.',
+  };
+
+  function setMode(m) {
+    S.mode = m; S.editing = m !== 'view';
+    var c = $('ovl');
+    c.classList.toggle('editing', S.editing);
+    c.classList.toggle('drawing', m === 'draw');
+    ['view', 'select', 'draw'].forEach(function (k) { $('mode-' + k).setAttribute('aria-pressed', k === m ? 'true' : 'false'); });
+    setHint(MODE_HINT[m]);
+    S.stroke = null; S.ovlDirty = true;
+    refreshSketchItem();
+  }
+  function setHint(t) { var h = $('sketch-hint'); h.textContent = t; h.hidden = !t; }
+
+  function updateSketchBar() {
+    var u = $('btn-undo'), d = $('btn-delete');
+    if (!u) return;
+    u.disabled = !S.undo.length;
+    d.disabled = !((S.domPicked && S.dom) || (!S.domPicked && S.objs[S.sel]));
+  }
+
+  var SHAPE_LABEL = { line: 'Straight line', polyline: 'Polyline', circle: 'Circle', ellipse: 'Ellipse', rect: 'Rectangle', polygon: 'Polygon' };
+  var ROLE_LABEL = { solid: 'Solid object (forces counted)', wall: 'Wall (no force read-out)', domain: 'Flow domain boundary' };
+  var CLOSED_TYPES = ['circle', 'ellipse', 'rect', 'polygon', 'triangle'];
+
+  // The row under the picture: shape and role of the selection, or the condition of a picked domain edge.
+  function buildSketchItem() {
+    var host = $('sketch-item');
+    var shape = makeControl({ key: 'shape', type: 'select', label: 'Recognised as', options: {} }, function (v) { convertLast(v); }, 'k-');
+    var role = makeControl({ key: 'role', type: 'select', label: 'Use as', options: ROLE_LABEL }, function (v) { setRole(v); }, 'k-');
+    host.appendChild(shape); host.appendChild(role);
+    var edge = document.createElement('div');
+    edge.id = 'k-edge';
+    var h = document.createElement('div');
+    h.className = 'edge-head'; h.id = 'k-edge-head';
+    edge.appendChild(h);
+    DOM_BC.forEach(function (d) {
+      edge.appendChild(makeControl(d, function (v) { setDomainBc(S.domEdge, d.key, v); }, 'k-'));
+    });
+    host.appendChild(edge);
+  }
+
+  function refreshSketchItem() {
+    var host = $('sketch-item');
+    if (!host) return;
+    var o = S.domPicked ? null : S.objs[S.sel], dom = S.domPicked && domainOn();
+    host.hidden = !S.editing || !(o || dom);
+    if (host.hidden) return;
+    var lastHere = S.last && (dom ? S.last.obj === 'dom' : S.last.obj === o);
+    var shapeRow = $('k-row-shape'), sel = $('k-in-shape');
+    shapeRow.hidden = !lastHere;
+    if (lastHere) {
+      var opts = S.last.fit.options.filter(function (k) { return !(dom && (k === 'line' || k === 'polyline')); });
+      var html = opts.map(function (k) { return '<option value="' + k + '">' + SHAPE_LABEL[k] + '</option>'; }).join('');
+      if (sel.innerHTML !== html) sel.innerHTML = html;
+      sel.value = S.last.fit.kind;
+    }
+    var role = dom ? 'domain' : o.wall ? 'wall' : 'solid', rs = $('k-in-role');
+    rs.value = role;
+    rs.querySelector('option[value="domain"]').disabled = !dom && CLOSED_TYPES.indexOf(o.type) < 0;
+    var showEdge = dom && S.domEdge >= 0 && S.dom.bcs[S.domEdge];
+    $('k-edge').hidden = !showEdge;
+    if (showEdge) {
+      $('k-edge-head').textContent = L.domainOutline(S.dom).groups[S.domEdge].name;
+      showDomainEdgeControls(S.domEdge, 'k-');
+    }
+  }
+
+  function strokeBox(raw) {
+    var b = { x0: Infinity, x1: -Infinity, y0: Infinity, y1: -Infinity };
+    raw.forEach(function (q) { b.x0 = Math.min(b.x0, q[0]); b.x1 = Math.max(b.x1, q[0]); b.y0 = Math.min(b.y0, q[1]); b.y1 = Math.max(b.y1, q[1]); });
+    return b;
+  }
+
+  // Default role of a new stroke: a closed shape that covers much of the picture or touches two of
+  // its sides is the domain, other closed shapes are solid objects, open strokes are walls.
+  function defaultRole(fit, raw) {
+    if (!fit.closed) return 'wall';
+    var b = strokeBox(raw), A = M.aspect, t = 2 * SK.edgeSnap;
+    var touches = (b.x0 < t) + (b.x1 > A - t) + (b.y0 < t) + (b.y1 > 1 - t);
+    return (b.x1 - b.x0) * (b.y1 - b.y0) >= SK.domainMinFraction * A || touches >= 2 ? 'domain' : 'solid';
+  }
+
+  // Put a fitted stroke into the case as the given role, in place of the current target if replace.
+  function placeFit(fit, role, raw, replace) {
+    var at = S.objs.length;
+    if (replace) {
+      if (S.last && S.last.obj === 'dom') S.dom = null;
+      else if (S.last) { var i = S.objs.indexOf(S.last.obj); if (i >= 0) { S.objs.splice(i, 1); at = i; } }
+    }
+    if (role === 'domain' && fit.closed) {
+      S.dom = L.domainFromFit(fit);
+      S.p.scene = 'custom';
+      S.sel = -1; S.domPicked = true; S.domEdge = -1;
+      S.last = { fit: fit, raw: raw, obj: 'dom' };
+    } else {
+      if (S.objs.length >= M.maxObjects) { setHint('Up to ' + M.maxObjects + ' shapes. Delete one first.'); return false; }
+      var o = L.objectFromFit(fit, role === 'wall');
+      S.objs.splice(at, 0, o);
+      S.sel = at; S.domPicked = false; S.domEdge = -1;
+      S.last = { fit: fit, raw: raw, obj: o };
+    }
+    return true;
+  }
+
+  // A finished stroke (points in units of H).
+  function finishStroke(raw) {
+    var fit = L.recognizeStroke(raw);
+    if (!fit) { // a tap: select what is under it
+      var q = raw[0], hit = pickAt(q[0], q[1], 22 / ($('ovl').clientHeight || 300));
+      if (hit) { if (hit.dom) selectDomain(hit.edge); else selectObject(hit.obj); }
+      return;
+    }
+    pushUndo();
+    var role = defaultRole(fit, raw);
+    if (!placeFit(fit, role, raw, false)) { S.undo.pop(); return; }
+    var name = SHAPE_LABEL[fit.kind].toLowerCase();
+    setHint('Recognised ' + (/^[aeiou]/.test(name) ? 'an ' : 'a ') + name + ', used as ' + (role === 'domain' ? 'the flow domain' : role === 'wall' ? 'a wall' : 'a solid object') + '. Change either below if that is wrong.');
+    objectsChanged();
+  }
+
+  // The last stroke, fitted again as another shape.
+  function convertLast(kind) {
+    if (!S.last || kind === S.last.fit.kind || S.last.fit.options.indexOf(kind) < 0) { refreshSketchItem(); return; }
+    var fit = L.fitStroke(S.last.raw, kind);
+    if (!fit) { refreshSketchItem(); return; }
+    fit.options = S.last.fit.options;
+    var role = S.last.obj === 'dom' ? 'domain' : S.last.obj.wall ? 'wall' : 'solid';
+    pushUndo();
+    placeFit(fit, role, S.last.raw, true);
+    objectsChanged();
+  }
+
+  // Change what the selection is: solid object, wall, or the flow domain.
+  function setRole(role) {
+    var o = S.domPicked ? null : S.objs[S.sel], dom = S.domPicked && S.dom;
+    var cur = dom ? 'domain' : o ? (o.wall ? 'wall' : 'solid') : null;
+    if (!cur || role === cur) return;
+    var lastHere = S.last && (dom ? S.last.obj === 'dom' : S.last.obj === o);
+    pushUndo();
+    if (lastHere && (role !== 'domain' || S.last.fit.closed)) { placeFit(S.last.fit, role, S.last.raw, true); objectsChanged(); return; }
+    if (o && role !== 'domain') { o.wall = role === 'wall'; objectsChanged(); return; }
+    if (o) { // object to domain
+      var d = L.domainFromObject(o);
+      if (!d) { S.undo.pop(); refreshSketchItem(); return; }
+      S.objs.splice(S.sel, 1);
+      S.dom = L.defaultDomainBcs(L.snapDomain(d));
+      S.p.scene = 'custom'; S.sel = -1; S.domPicked = true; S.domEdge = -1;
+    } else { // domain to object
+      if (S.objs.length >= M.maxObjects) { S.undo.pop(); setHint('Up to ' + M.maxObjects + ' shapes. Delete one first.'); refreshSketchItem(); return; }
+      S.objs.push(L.objectFromDomain(S.dom, role === 'wall'));
+      S.dom = null; S.domPicked = false; S.domEdge = -1; S.sel = S.objs.length - 1;
+    }
+    S.last = null;
+    objectsChanged();
+  }
+
+  /* Outline of an object in units of H, for drawing and picking: { pts, closed }. */
+  function objectOutline(o) {
+    var A = M.aspect, X = o.x * A, Y = o.y, Lh = o.size, a = (-o.angle * Math.PI) / 180, ca = Math.cos(a), sa = Math.sin(a);
+    var tw = function (loc, closed) { return { closed: closed, pts: loc.map(function (q) { return [X + q[0] * ca - q[1] * sa, Y + q[0] * sa + q[1] * ca]; }) }; };
+    var ring = function (rx, ry) { var out = []; for (var k = 0; k < 40; k++) { var t = (k * 2 * Math.PI) / 40; out.push([rx * Math.cos(t), ry * Math.sin(t)]); } return out; };
+    var box = function (hx, hy) { return [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]]; };
+    switch (o.type) {
+      case 'circle': return tw(ring(Lh / 2, Lh / 2), true);
+      case 'ellipse': return tw(ring(Lh / 2, (Lh * o.ar) / 2), true);
+      case 'rect': return tw(box(Lh / 2, (Lh * o.ar) / 2), true);
+      case 'plate': return tw([[-Lh / 2, 0], [Lh / 2, 0]], false);
+      case 'triangle': var d = o.ar * Lh; return tw([[-d / 2, 0], [d / 2, -Lh / 2], [d / 2, Lh / 2]], true);
+      case 'polygon': return { closed: true, pts: L.objectPoints(o) };
+      case 'polyline': return { closed: false, pts: L.objectPoints(o) };
+      case 'naca':
+        var af = L.parseNaca(o.naca) || L.parseNaca('0012'), up = [], lo = [];
+        for (var k2 = 0; k2 <= 24; k2++) {
+          var xc = 0.5 * (1 - Math.cos((Math.PI * k2) / 24));
+          var yt = 5 * af.t * (0.2969 * Math.sqrt(xc) - 0.126 * xc - 0.3516 * xc * xc + 0.2843 * xc * xc * xc - 0.1036 * xc * xc * xc * xc);
+          var yc = af.m > 0 ? (xc < af.p ? (af.m / (af.p * af.p)) * (2 * af.p * xc - xc * xc) : (af.m / ((1 - af.p) * (1 - af.p))) * (1 - 2 * af.p + 2 * af.p * xc - xc * xc)) : 0;
+          up.push([(xc - 0.25) * Lh, (yc + yt) * Lh]); lo.push([(xc - 0.25) * Lh, (yc - yt) * Lh]);
+        }
+        return tw(up.concat(lo.reverse()), true);
+    }
+    return tw(ring(Lh / 2, Lh / 2), true);
+  }
+
+  function distToPath(X, Y, pts, closed) {
+    var d = Infinity, n = pts.length;
+    for (var i = 0; i < (closed ? n : n - 1); i++) d = Math.min(d, L.segDist([X, Y], pts[i], pts[(i + 1) % n]));
+    if (n === 1) d = Math.hypot(X - pts[0][0], Y - pts[0][1]);
+    return d;
+  }
+
+  /* What is under (X, Y), in units of H: { obj: i } or { dom: true, edge: g } or null. reach in H. */
+  function pickAt(X, Y, reach) {
+    reach = Math.max(reach || 0, SK.pickRadius);
+    var best = null, bestD = Infinity;
+    S.objs.forEach(function (o, i) {
+      var ol = objectOutline(o);
+      var d = ol.closed && L.pointInPolygon(X, Y, ol.pts) ? 0 : distToPath(X, Y, ol.pts, ol.closed);
+      if (d <= reach && d < bestD) { bestD = d; best = { obj: i }; }
+    });
+    if (domainOn() && bestD > 0) {
+      var out = L.domainOutline(S.dom), n = out.pts.length;
+      for (var e = 0; e < n; e++) {
+        var dd = L.segDist([X, Y], out.pts[e], out.pts[(e + 1) % n]);
+        if (dd <= reach && dd < bestD) { bestD = dd; best = { dom: true, edge: out.edgeGroup[e] }; }
+      }
+    }
+    return best;
+  }
+
+  /* ---------- overlay: velocity vectors, sketch, picking and dragging ---------- */
 
   function overlaySize() {
     var c = $('ovl'), dpr = window.devicePixelRatio || 1;
@@ -422,6 +783,23 @@
       c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); S.ovlDirty = true;
     }
     return { c: c, w: w, h: h, dpr: dpr };
+  }
+
+  // A path in units of H, stroked with a halo then the colour.
+  function strokePath(ctx, o, pts, closed, col, width, dash) {
+    if (!pts.length) return;
+    var A = M.aspect, halo = L.OVERLAY.markerHalo;
+    ctx.beginPath();
+    pts.forEach(function (q, i) {
+      var X = (q[0] / A) * o.w, Y = (1 - q[1]) * o.h;
+      if (i) ctx.lineTo(X, Y); else ctx.moveTo(X, Y);
+    });
+    if (closed) ctx.closePath();
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.setLineDash(dash || []);
+    ctx.strokeStyle = halo[0]; ctx.lineWidth = width + halo[1]; ctx.stroke();
+    ctx.strokeStyle = col; ctx.lineWidth = width; ctx.stroke();
+    ctx.setLineDash([]);
   }
 
   function drawOverlay() {
@@ -461,39 +839,35 @@
         ctx.stroke();
       });
     }
-    if (S.editing) {
-      ctx.font = '600 12px system-ui, sans-serif';
-      var pick = getComputedStyle(document.documentElement).getPropertyValue('--pick').trim() || '#e11d74';
-      S.objs.forEach(function (ob, i) {
-        var X = ob.x * o.w, Y = (1 - ob.y) * o.h, r = Math.max(10, 0.5 * ob.size * o.h * Math.max(1, ob.ar) * 0.9);
-        var col = i === S.sel ? pick : L.OVERLAY.markerOther, halo = L.OVERLAY.markerHalo;
-        ctx.setLineDash(i === S.sel ? [5, 4] : [2, 4]);
-        ctx.lineWidth = i === S.sel ? 2.5 : 1.2;
-        ctx.strokeStyle = halo[0]; ctx.lineWidth += halo[1]; // halo
-        ctx.beginPath(); ctx.arc(X, Y, r, 0, 2 * Math.PI); ctx.stroke();
-        ctx.lineWidth -= halo[1]; ctx.strokeStyle = col;
-        ctx.beginPath(); ctx.arc(X, Y, r, 0, 2 * Math.PI); ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.fillStyle = col;
-        ctx.fillText(String(i + 1), X + r * 0.72 + 2, Y - r * 0.72 - 2);
-      });
+    if (!S.editing) return;
+    var pick = getComputedStyle(document.documentElement).getPropertyValue('--pick').trim() || '#ff3da8';
+    // Domain edges, coloured by condition; the picked edge group is thicker.
+    if (domainOn()) {
+      var out = L.domainOutline(S.dom), n = out.pts.length;
+      for (var e = 0; e < n; e++) {
+        var gi = out.edgeGroup[e], on = S.domPicked && (S.domEdge < 0 || S.domEdge === gi);
+        strokePath(ctx, o, [out.pts[e], out.pts[(e + 1) % n]], false, L.OVERLAY.bc[S.dom.bcs[gi].type], on ? 4 : 2, on ? null : [6, 4]);
+      }
+    }
+    ctx.font = '600 12px system-ui, sans-serif';
+    S.objs.forEach(function (ob, i) {
+      var ol = objectOutline(ob), on = i === S.sel && !S.domPicked, col = on ? pick : L.OVERLAY.markerOther;
+      strokePath(ctx, o, ol.pts, ol.closed, col, on ? 2.5 : 1.2, on ? [5, 4] : [2, 4]);
+      var top = ol.pts.reduce(function (b, q) { return q[1] > b[1] ? q : b; }, ol.pts[0]);
+      ctx.fillStyle = col;
+      ctx.fillText(String(i + 1), (top[0] / M.aspect) * o.w + 4, (1 - top[1]) * o.h - 4);
+    });
+    if (S.stroke && S.stroke.pts.length > 1) {
+      strokePath(ctx, o, S.stroke.pts, false, L.OVERLAY.stroke[1], 2.5);
     }
   }
 
   var drag = null;
+  // Pointer position as fractions of the picture (x of Lx, y of H, y up) and in units of H.
   function pointerPos(e) {
     var r = $('ovl').getBoundingClientRect();
-    return { x: (e.clientX - r.left) / r.width, y: 1 - (e.clientY - r.top) / r.height, r: r };
-  }
-  // Nearest object within its own radius (or a finger's width).
-  function pick(pt) {
-    var best = -1, bestD = Infinity;
-    S.objs.forEach(function (o, i) {
-      var dx = (pt.x - o.x) * pt.r.width, dy = (pt.y - o.y) * pt.r.height;
-      var d = Math.sqrt(dx * dx + dy * dy), reach = Math.max(22, 0.6 * o.size * pt.r.height * Math.max(1, o.ar));
-      if (d < reach && d < bestD) { bestD = d; best = i; }
-    });
-    return best;
+    var x = (e.clientX - r.left) / r.width, y = 1 - (e.clientY - r.top) / r.height;
+    return { x: x, y: y, X: x * M.aspect, Y: y, r: r };
   }
   function clampPos(v) { return Math.min(1, Math.max(0, +v.toFixed(3))); }
 
@@ -501,30 +875,42 @@
     var c = $('ovl');
     c.addEventListener('pointerdown', function (e) {
       if (!S.editing) return;
-      var pt = pointerPos(e), i = pick(pt);
-      if (i >= 0) S.sel = i;
-      var o = S.objs[S.sel];
-      if (!o) return;
       e.preventDefault();
       try { c.setPointerCapture(e.pointerId); } catch (err) { /* older browsers */ }
-      // Grabbing an object keeps the grab offset; tapping elsewhere moves the selected object there.
-      drag = { id: e.pointerId, dx: i >= 0 ? o.x - pt.x : 0, dy: i >= 0 ? o.y - pt.y : 0 };
-      if (i < 0) { o.x = clampPos(pt.x); o.y = clampPos(pt.y); objectsChanged(true); }
-      refreshObjectPanel();
-      S.ovlDirty = true;
+      var pt = pointerPos(e);
+      if (S.mode === 'draw') { S.stroke = { id: e.pointerId, pts: [[pt.X, pt.Y]] }; S.ovlDirty = true; return; }
+      var hit = pickAt(pt.X, pt.Y, 22 / pt.r.height);
+      if (!hit) { S.sel = -1; S.domPicked = false; S.domEdge = -1; S.ovlDirty = true; refreshControls(); return; }
+      if (hit.dom) { selectDomain(hit.edge); return; }
+      selectObject(hit.obj);
+      var o = S.objs[S.sel];
+      drag = { id: e.pointerId, dx: o.x - pt.x, dy: o.y - pt.y, moved: false };
     });
     c.addEventListener('pointermove', function (e) {
+      if (S.stroke && e.pointerId === S.stroke.id) {
+        var q = pointerPos(e), last = S.stroke.pts[S.stroke.pts.length - 1];
+        if (Math.hypot(q.X - last[0], q.Y - last[1]) > 0.004) { S.stroke.pts.push([q.X, q.Y]); S.ovlDirty = true; }
+        return;
+      }
       if (!drag || e.pointerId !== drag.id) return;
       var pt = pointerPos(e), o = S.objs[S.sel];
       if (!o) return;
+      if (!drag.moved) { pushUndo(); drag.moved = true; }
       o.x = clampPos(pt.x + drag.dx); o.y = clampPos(pt.y + drag.dy);
       objectsChanged(true);
       setControl(L.OBJ_PARAMS[0], o.x, 'o-'); setControl(L.OBJ_PARAMS[1], o.y, 'o-');
     });
     var end = function (e) {
+      if (S.stroke && e.pointerId === S.stroke.id) {
+        var pts = S.stroke.pts;
+        S.stroke = null; S.ovlDirty = true;
+        if (e.type === 'pointerup') finishStroke(pts);
+        return;
+      }
       if (!drag || e.pointerId !== drag.id) return;
+      var moved = drag.moved;
       drag = null;
-      objectsChanged();
+      if (moved) objectsChanged();
     };
     c.addEventListener('pointerup', end);
     c.addEventListener('pointercancel', end);
@@ -576,7 +962,7 @@
   }
 
   function rebuildGeometry() {
-    S.geo = L.buildGeometry(S.nx, S.ny, S.p, S.objs);
+    S.geo = L.buildGeometry(S.nx, S.ny, S.p, S.objs, S.dom);
     S.solver.setGeometry(S.geo);
   }
 
@@ -850,21 +1236,26 @@
 
   function init() {
     var h = readHash();
-    S.p = h.p; S.objs = h.objs; S.sel = S.objs.length ? 0 : -1;
+    S.p = h.p; S.objs = h.objs; S.dom = h.dom; S.sel = S.objs.length ? 0 : -1;
     var q = new URLSearchParams(location.search);
     var b = coerce(param('backend'), q.get('backend'));
     if (b) S.p.backend = b;
+    buildSketchItem();
     buildControls();
-    setEditing($('grp-objects').open);
+    setMode($('grp-objects').open ? 'select' : 'view');
     bindOverlay();
+    ['view', 'select', 'draw'].forEach(function (m) { $('mode-' + m).addEventListener('click', function () { setMode(m); }); });
+    $('btn-undo').addEventListener('click', undo);
+    $('btn-delete').addEventListener('click', deleteSelected);
     $('btn-play').addEventListener('click', function () {
       if (S.unstable) { resetFlow(); S.running = true; } else S.running = !S.running;
       updatePlayButton();
     });
     $('btn-reset').addEventListener('click', function () { resetFlow(); S.running = true; updatePlayButton(); });
     $('btn-defaults').addEventListener('click', function () {
+      pushUndo();
       var keep = S.p.backend, d = sceneDefaults(S.p.scene);
-      S.p = d.p; S.p.backend = keep; S.objs = d.objs; S.sel = S.objs.length ? 0 : -1;
+      S.p = d.p; S.p.backend = keep; S.objs = d.objs; S.dom = null; S.domPicked = false; S.last = null; S.sel = S.objs.length ? 0 : -1;
       writeHash(); updateSampling(); createSolver();
     });
     $('btn-link').addEventListener('click', function () {
@@ -886,7 +1277,16 @@
     setParam: function (k, v) { setParam(param(k), v); },
     addObject: addObject,
     removeObject: removeObject,
-    select: function (i) { S.sel = i; refreshObjectPanel(); S.ovlDirty = true; },
+    select: function (i) { selectObject(i); },
+    selectDomain: selectDomain,
+    setMode: setMode,
+    undo: undo,
+    deleteSelected: deleteSelected,
+    // A stroke in units of H (X 0..aspect, Y 0..1, Y up), as if drawn in Draw mode.
+    stroke: function (pts) { finishStroke(pts); },
+    convertLast: convertLast,
+    setRole: setRole,
+    setDomainBc: setDomainBc,
     setObject: function (k, v) { setObjectParam(L.OBJ_PARAMS.filter(function (d) { return d.key === k; })[0], v); },
     encodeObjects: encodeObjects, decodeObjects: decodeObjects,
   };

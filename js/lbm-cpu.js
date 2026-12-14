@@ -300,7 +300,7 @@
         var o = 4 * (py * Wp + px), m = mask[cy * nx + Math.floor(px / k)], col;
         data[o + 3] = 255;
         if (m & 1) {
-          col = m === MASK.OBJECT ? colObj : colWall;
+          col = m === MASK.OBJECT || m === MASK.SKETCH_WALL ? colObj : colWall;
           data[o] = col[0]; data[o + 1] = col[1]; data[o + 2] = col[2];
           continue;
         }

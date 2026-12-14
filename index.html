@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#000000">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
-  <meta name="description" content="Interactive 2D lattice Boltzmann flow solver that runs in the browser: place objects, set edge boundary conditions, and see contours and velocity vectors.">
+  <meta name="description" content="Interactive 2D lattice Boltzmann flow solver that runs in the browser: sketch a domain and objects, set boundary conditions, and see contours and velocity vectors.">
   <title>Pocket Flow 2D · lattice Boltzmann</title>
   <link rel="stylesheet" href="css/style.css">
 </head>
@@ -20,9 +20,20 @@
     <section class="viewer">
       <div class="canvas-wrap">
         <canvas id="view" aria-label="Flow field"></canvas>
-        <canvas id="ovl" aria-label="Velocity vectors and object markers"></canvas>
+        <canvas id="ovl" aria-label="Velocity vectors, sketch and object markers"></canvas>
         <div id="overlay" class="overlay" hidden></div>
       </div>
+      <div class="toolbar sketchbar" id="sketchbar">
+        <div class="seg" role="group" aria-label="Picture mode">
+          <button id="mode-view" type="button" aria-pressed="true">View</button>
+          <button id="mode-select" type="button" aria-pressed="false">Select</button>
+          <button id="mode-draw" type="button" aria-pressed="false">Draw</button>
+        </div>
+        <button id="btn-undo" type="button" disabled>Undo</button>
+        <button id="btn-delete" type="button" disabled>Delete</button>
+      </div>
+      <p class="note sketch-hint" id="sketch-hint" hidden></p>
+      <div class="sketch-item" id="sketch-item" hidden></div>
       <div class="legend">
         <span id="legend-min"></span>
         <canvas id="legend-bar" width="256" height="8"></canvas>
@@ -74,6 +85,7 @@
   </main>
 
   <script src="js/config.js"></script>
+  <script src="js/sketch.js"></script>
   <script src="js/geometry.js"></script>
   <script src="js/lbm-cpu.js"></script>
   <script src="js/lbm-webgpu.js"></script>

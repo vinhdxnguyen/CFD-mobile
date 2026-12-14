@@ -35,7 +35,8 @@ LBM.D2Q9 = {
 LBM.MASK = {
   FLUID: 0,
   OBJECT: 1, // solid object: momentum exchange is summed into Cd and Cl
-  WALL: 3, // solid scene wall (pipe walls, step, baffles): no force read-out
+  WALL: 3, // solid scene wall (pipe walls, step, baffles, outside a sketched domain): no force read-out, drawn black
+  SKETCH_WALL: 5, // sketched wall inside the flow: no force read-out, drawn white like the objects
   VELOCITY: 2, // fixed velocity, equilibrium at rho = 1
   PRESSURE: 4, // fixed pressure, velocity copied from the inner neighbour
   ZEROGRAD: 6, // zero gradient: all populations copied from the inner neighbour
@@ -101,6 +102,9 @@ LBM.OBJECTS = {
   naca: { label: 'NACA 4-digit airfoil', short: 'Airfoil', lengthName: 'chord', size: 0.4, angle: 5, ar: 1, naca: '0012', has: ['angle', 'naca'] },
   plate: { label: 'Flat plate', short: 'Plate', lengthName: 'length', size: 0.25, angle: 90, ar: 1, has: ['angle'] },
   triangle: { label: 'Triangle (wedge, apex upstream)', short: 'Triangle', lengthName: 'base', size: 0.2, angle: 0, ar: 1, has: ['angle', 'ar'] },
+  // Sketched shapes: pts are vertices relative to the pivot, scaled by size (the circumscribed diameter).
+  polygon: { label: 'Polygon (sketched)', short: 'Polygon', lengthName: 'circumscribed diameter', size: 0.2, angle: 0, ar: 1, has: ['angle'], sketchOnly: true },
+  polyline: { label: 'Polyline wall (sketched)', short: 'Polyline', lengthName: 'circumscribed diameter', size: 0.2, angle: 0, ar: 1, has: ['angle'], sketchOnly: true },
 };
 
 /* Per-object controls. */
@@ -136,6 +140,11 @@ LBM.EDGE_IDS = ['L', 'L2', 'R', 'B', 'T'];
  * with their own conditions (the U-bend has its inlet and outlet there).
  */
 LBM.SCENES = {
+  custom: {
+    label: 'Custom sketch (draw your own)', Re: 100, profile: 'uniform', lref: 1, lrefName: 'domain height H',
+    edges: { L: ['velocity', 1], R: ['pressure', 0], B: ['slip'], T: ['slip'] },
+    objects: [],
+  },
   external: {
     label: 'External flow (wind tunnel)', Re: 100, profile: 'uniform', lref: 1, lrefName: 'domain height H',
     edges: { L: ['velocity', 1], R: ['pressure', 0], B: ['slip'], T: ['slip'] },
@@ -173,6 +182,33 @@ LBM.SCENES = {
     edges: { L: ['velocity', 1], R: ['pressure', 0], B: ['noslip'], T: ['noslip'] },
     objects: [],
   },
+};
+
+/*
+ * Sketch recognition (js/sketch.js). Lengths are in units of H; residuals are
+ * rms distances divided by the stroke's equivalent radius P / 2π.
+ */
+LBM.SKETCH = {
+  samples: 64, // a stroke is resampled to this many equally spaced points
+  minLength: 0.03, // strokes shorter than this are taps
+  closeGap: 0.2, // a stroke is closed if its ends are closer than this × its length
+  lineTol: 0.03, // an open stroke is a straight line if its rms distance to the fit is below this × its length
+  closedTol: 0.12, // largest relative residual accepted for a closed shape
+  rdpOpen: 0.03, // corner detection tolerance (Ramer–Douglas–Peucker), × path length
+  rdpClosed: 0.025,
+  minCornerDeg: 25, // corners that turn less than this are merged
+  rectAngleTol: 25, // a 4-corner shape is a rectangle if each corner is 90° ± this
+  maxPolygonCorners: 6, // more corners than this reads as a smooth curve
+  preferCorners: 0.6, // a rectangle or polygon wins if its residual is below this × the ellipse's
+  circleRatio: 0.85, // an ellipse with minor/major above this is a circle
+  preferCircle: 1.3, // or if the circle's residual is within this × the ellipse's
+  snapDeg: 6, // lines and axes within this of horizontal or vertical are snapped
+  edgeSnap: 0.04, // domain corners closer than this to the picture's edge move onto it
+  domainMinFraction: 0.3, // a new closed shape covering this fraction of the picture defaults to the domain
+  arcSegments: 24, // segments per quarter arc of a circular or elliptical domain
+  maxDomainPoints: 40,
+  pickRadius: 0.05, // tap distance for picking a shape or a domain edge
+  undoDepth: 30,
 };
 
 /* Displayed fields. id is the code used by both renderers.
@@ -224,7 +260,7 @@ LBM.COLORMAPS = {
     [0.788, 0.845, 0.939], [0.865, 0.865, 0.865], [0.958, 0.769, 0.678],
     [0.958, 0.602, 0.481], [0.865, 0.397, 0.312], [0.706, 0.016, 0.15],
   ],
-  solid: [1, 1, 1], // objects: white, so the flow field stands out on the dark page
+  solid: [1, 1, 1], // objects and sketched walls: white, so the flow field stands out on the dark page
   wall: [0, 0, 0], // scene walls (pipe, bend, step, baffles): black, the same as the page, so they read as background
   line: [0.08, 0.08, 0.1], // contour lines
   lineMix: 0.55, // contour line opacity
@@ -235,7 +271,10 @@ LBM.CMAP_IDS = ['rainbow', 'viridis', 'coolwarm'];
 LBM.OVERLAY = {
   vector: [['rgba(0,0,0,0.8)', 3], ['rgba(255,255,255,0.95)', 1.4]], // white arrows with a black halo
   markerHalo: ['rgba(0,0,0,0.8)', 2], // halo colour and extra width behind selection rings
-  markerOther: 'rgba(255,255,255,0.85)', // rings of objects that are not selected
+  markerOther: 'rgba(255,255,255,0.85)', // outlines of shapes that are not selected
+  stroke: ['rgba(0,0,0,0.8)', 'rgba(255,255,255,0.95)'], // the stroke being drawn: halo, core
+  // Domain edges, coloured by their condition (also the swatches in the Boundary conditions panel).
+  bc: { velocity: '#3fd0dc', pressure: '#ff8a4c', zerograd: '#ffd84a', noslip: '#ffffff' },
   // The selected ring uses the CSS variable --pick.
 };
 /* Colour schemes the user picks from: the map for unsigned (seq) and signed (div) fields. */
@@ -247,7 +286,7 @@ LBM.CMAPS = {
 /* Control groups, in display order. The objects group is built in app.js. */
 LBM.GROUPS = [
   { id: 'scene', label: 'Scene', open: true },
-  { id: 'objects', label: 'Objects', open: false, custom: true },
+  { id: 'objects', label: 'Sketch and objects', open: false, custom: true },
   { id: 'bc', label: 'Boundary conditions', open: false },
   { id: 'display', label: 'Results display', open: true },
   { id: 'model', label: 'Numerics', open: false },
@@ -324,7 +363,7 @@ LBM.PARAMS = [
 /* A new object of the given type with the library defaults, placed at (x, y). */
 LBM.newObject = function (type, x, y) {
   var d = LBM.OBJECTS[type];
-  return { type: type, x: x, y: y, size: d.size, angle: d.angle, ar: d.ar, naca: d.naca || '0012' };
+  return { type: type, x: x, y: y, size: d.size, angle: d.angle, ar: d.ar, naca: d.naca || '0012', wall: false };
 };
 
 /* Load a scene's parameters into p; returns the scene's objects. */

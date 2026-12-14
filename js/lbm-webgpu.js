@@ -192,7 +192,7 @@
     s += '    let inside = step(1e-3, g) * step(g, lev - 1e-3);\n';
     s += '    col = mix(col, vec3f(' + C.line.map(flt).join(', ') + '), ' + flt(C.lineMix) + ' * clamp(1.0 - d, 0.0, 1.0) * inside);\n  }\n';
     s += '  let m = mask[at(i32(floor(pos.x / k)), i32(R.ny) - 1 - i32(floor(pos.y / k)))];\n';
-    s += '  if (m == ' + u(MASK.OBJECT) + ') { return vec4f(' + C.solid.map(flt).join(', ') + ', 1.0); }\n';
+    s += '  if (m == ' + u(MASK.OBJECT) + ' || m == ' + u(MASK.SKETCH_WALL) + ') { return vec4f(' + C.solid.map(flt).join(', ') + ', 1.0); }\n';
     s += '  if ((m & 1u) == 1u) { return vec4f(' + C.wall.map(flt).join(', ') + ', 1.0); }\n';
     s += '  return vec4f(col, 1.0);\n}\n';
     return s;

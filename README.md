@@ -1,6 +1,6 @@
 # Pocket Flow 2D
 
-A phone-friendly 2D flow simulator that runs entirely in the browser. It solves the lattice Boltzmann equations on the GPU through WebGPU, and falls back to plain JavaScript on the CPU where WebGPU is missing. You place objects in a wind tunnel or pipe, set the boundary conditions on each edge, and watch contours of |u|, vorticity, pressure or a velocity component, with velocity vectors on top, plus Cd, Cl and the Strouhal number.
+A phone-friendly 2D flow simulator that runs entirely in the browser. It solves the lattice Boltzmann equations on the GPU through WebGPU, and falls back to plain JavaScript on the CPU where WebGPU is missing. You sketch the flow domain and the obstacles with a finger (or start from a preset scene), set a boundary condition on each edge, and watch contours of |u|, vorticity, pressure or a velocity component, with velocity vectors on top, plus Cd, Cl and the Strouhal number.
 
 It is meant for trends: what happens to the wake when Re doubles, how a tube bank redistributes the flow, what an outlet condition does. It is not meant for design numbers.
 
@@ -16,7 +16,7 @@ To publish on GitHub Pages:
 
 The `.nojekyll` file tells Pages to serve the files as they are.
 
-**Copy link** stores the whole case in the address: the scene, every changed setting and the object list. A colleague who opens the link gets the same case. Adding `?backend=cpu` to the address forces the JavaScript solver.
+**Copy link** stores the whole case in the address: the scene, every changed setting, the object list and a sketched domain with its edge conditions. A colleague who opens the link gets the same case. Adding `?backend=cpu` to the address forces the JavaScript solver.
 
 ## Browser support
 
@@ -33,6 +33,59 @@ The badge at the top of the page shows which backend and grid are running.
 
 ## What you can set
 
+### Sketching your own case
+
+Under the picture there is a mode switch, **View · Select · Draw**, with **Undo** and **Delete**.
+
+- **Draw:** draw one shape per stroke. When you lift your finger, the stroke is fitted and snapped to a shape (see *How strokes are recognised* below). What it becomes depends on the shape:
+  - a closed shape that covers at least 30 % of the picture, or touches two of its sides, becomes the **flow domain** (and the scene switches to *Custom sketch*);
+  - a smaller closed shape becomes a **solid object**, whose force counts in Cd and Cl;
+  - an open stroke (a line or a bent line) becomes a **wall**: solid, drawn white, but its force is not counted.
+
+  A row under the picture then shows **Recognised as** (change a rectangle to an ellipse or a polygon, a line to a polyline, and so on; the same stroke is fitted again) and **Use as** (solid object, wall or flow domain). Lines, bent lines, plates and airfoils can't be a domain, because they don't enclose anything.
+- **Select:** tap a shape to select it, drag it to move it, tap empty space to clear the selection. Tapping near an edge of the sketched domain selects that edge, and the row under the picture then shows its condition. Sizes, angles and other settings of the selected object are under **Sketch and objects**.
+- **Delete** removes the selected object, or the sketched domain (the four box edges and their conditions come back). **Undo** goes back one step, up to 30 steps: drawing, moving, deleting, role and shape changes, edge conditions and other settings that change the case.
+- The preset scenes stay as templates. Pick one, then draw on top of it: drawn objects join the scene's objects, and drawing a domain switches to *Custom sketch* and keeps the objects.
+- The domain lives in the picture's 2.5 H × H frame; anything outside the domain is wall. Domain corners within 0.04 H of the frame are moved onto it.
+
+**Default conditions of a new domain.** The edge (or arc) facing furthest upstream, −x, is a fixed-velocity inlet, the one facing furthest downstream is a fixed-pressure outlet at Cp = 0, and the rest are no-slip walls. Change them under **Boundary conditions**, which lists one entry per domain edge when a domain is sketched, coloured as on the picture in Select and Draw mode: cyan for velocity, orange for pressure, yellow for zero gradient, white for no-slip.
+
+**Edge groups.** A rectangle or polygon has one condition per straight edge. A circle or ellipse has four arcs, each a quarter of the outline centred on its right, top, left and bottom (in the ellipse's own axes).
+
+#### How strokes are recognised
+
+All lengths are in units of H, and every threshold is in `LBM.SKETCH` in `js/config.js`.
+
+1. The stroke is resampled to 64 points equally spaced along its path (length P). It is **closed** if its two ends are closer than 0.2 P.
+2. **Open strokes.** A least-squares line through the points (the principal axis of their scatter) is accepted when the rms distance to it is below 0.03 P. Otherwise the corners are found with the Ramer–Douglas–Peucker algorithm (tolerance 0.03 P), corners that turn by less than 25° are merged, and the stroke becomes a polyline.
+3. **Closed strokes** are fitted four ways, and each fit's rms distance to the stroke is divided by the stroke's equivalent radius P/2π:
+   - **circle:** algebraic (Kåsa) fit, minimising Σ(x² + y² + Dx + Ey + F)²;
+   - **ellipse:** the direct least-squares ellipse fit of Fitzgibbon, Pilu and Fisher (1999), in the numerically stable form of Halíř and Flusser (1998), on centred and scaled points; the 3×3 eigenproblem is solved through its characteristic cubic;
+   - **polygon:** Ramer–Douglas–Peucker corners on the closed loop (tolerance 0.025 P), merging corners that turn by less than 25°;
+   - **rectangle:** four polygon corners, each 90° ± 25°. The orientation is the circular mean of 4θ over the four edges (so edges at θ and θ + 90° agree), and the side lengths come from the corner positions in that frame.
+4. The simplest model whose relative residual is small wins: a rectangle if it has four right-ish corners and its residual is below 0.6 × the ellipse's; then a polygon with 3 to 6 corners under the same test; then an ellipse, unless its axis ratio is above 0.85 or the circle's residual is within 1.3 × the ellipse's, in which case a circle.
+5. Lines, rectangle sides and ellipse axes within 6° of horizontal or vertical are snapped to it.
+
+In tests with synthetic noisy strokes (lines, a V, circles, rotated ellipses and rectangles, a triangle, a pentagon, each with three kinds of noise), all 36 were recognised as drawn. With much heavier wobble, a small rotated rectangle came out as an ellipse; **Recognised as** fixes that in one tap.
+
+#### How a sketched domain becomes lattice boundary conditions
+
+The domain is rasterised once, in JavaScript, into the same mask and aux arrays that the scenes use, so the CPU and GPU solvers see identical cells.
+
+1. A cell whose centre lies outside the outline (even-odd rule), and every cell of the outermost ring of the grid, is a wall cell. Curved outlines are polygons of 24 segments per quarter arc.
+2. Objects are filled in, but only on fluid cells, so an object that overlaps the outline is cut by it.
+3. Every outside wall cell that shares a side with a fluid cell is a boundary candidate. It takes the condition of the outline edge **nearest to its centre**:
+   - **no-slip:** it stays a wall cell, so the wall is the usual halfway bounce-back;
+   - **fixed velocity:** it becomes a fixed-velocity cell. Its velocity is the set speed × the profile × the **inward normal of that edge**. With the parabolic profile, the profile 6q(1 − q) runs along the edge group by arc length, so its mean is the set speed;
+   - **fixed pressure:** a fixed-pressure cell at ρ = 1 + Cp·½U²/c_s², with the velocity of its inner neighbour;
+   - **zero gradient:** it copies all populations from its inner neighbour.
+
+   The inner neighbour is the fluid side-neighbour (left, right, below or above) whose direction is closest to the edge's inward normal. That is the same cell type and the same direction code as on the box edges, so the solvers need no new rule.
+4. The outflow sponge grows towards every pressure or zero-gradient cell, over 0.15 × the box length or 0.3 × the domain's smaller extent, whichever is shorter.
+5. The reference length L is the first **solid** object's length. With no solid object it is the width of the velocity inlets (their cell count), and with no inlet it is H. The stats line under the chart names which one is used.
+
+On a straight edge that runs along the grid this is exactly what the box edges do: a full-frame rectangle domain gives the same Cd as the old box with no-slip sides (1.89 against 1.86 at Re 100, H = 64, the domain loses the outer ring of cells).
+
 ### Scenes
 
 | Scene | Edges | Built-in geometry | Reference length L |
@@ -43,12 +96,13 @@ The badge at the top of the page shows which backend and grid are running.
 | U-bend | lower-left leg in, upper-left leg out, no-slip elsewhere | two legs of width 0.32 H joined by a half annulus | leg width |
 | Tube bank (heat-exchanger cross-flow) | as external flow | 14 staggered tubes, D = 0.12 H | tube diameter |
 | Baffled channel (heat-exchanger shell side) | as the pipe | three baffles, each closing 62 % of the height | H |
+| Custom sketch | velocity in, pressure out, free-slip top and bottom, until you draw a domain | none | see above |
 
 Choosing a scene loads its edges, objects, inlet profile and Re. Everything can be changed afterwards.
 
 ### Objects
 
-Each scene can hold up to 24 objects from this library:
+Each scene can hold up to 24 objects (drawn or added from the list) from this library:
 
 | Object | Length L | Other settings |
 |---|---|---|
@@ -58,15 +112,19 @@ Each scene can hold up to 24 objects from this library:
 | NACA 4-digit airfoil | chord | angle of attack (about the quarter chord), the 4 digits |
 | Flat plate | length | angle; thickness 8 % of length, at least 3 cells |
 | Triangle (wedge, apex upstream) | base | angle, depth/base |
+| Polygon (sketched only) | circumscribed diameter | angle; the corners are the sketched ones |
+| Polyline wall (sketched only) | circumscribed diameter | angle; thickness 8 % of its size, at least 3 cells |
+
+Any object can be a **wall** instead of a solid object (Use as, under the picture). A wall is drawn white and blocks the flow the same way, but its force is left out of Cd and Cl and it is never the reference length.
 
 - A sphere has no 2D equivalent. The cylinder is its 2D section, so a "sphere" shows the flow past a cylinder, which sheds differently and has a different Cd from a real sphere.
 - Positions are fractions of the domain (x of its length, y of its height). Sizes are fractions of the height H.
-- With the **Objects** panel open, you can tap an object on the picture to select it and drag it to move it. Tapping empty space moves the selected object there.
-- Re, Cd, Cl and St always use **object 1's** length. Cd and Cl are the summed force on all objects, divided by ½ρU²L.
+- Opening the **Sketch and objects** panel switches the picture to Select mode, so you can tap an object to select it and drag it to move it.
+- Re, Cd, Cl and St use the **first solid object's** length. Cd and Cl are the summed force on all solid objects, divided by ½ρU²L.
 
 ### Boundary conditions
 
-Each edge (left, right, bottom, top) takes one of the conditions in the table below. In the U-bend the left edge is split into two halves with their own conditions.
+Each edge (left, right, bottom, top) takes one of the conditions in the table below. In the U-bend the left edge is split into two halves with their own conditions. A sketched domain replaces the four edges with its own (see *How a sketched domain becomes lattice boundary conditions*); it offers fixed velocity, fixed pressure, zero gradient and no-slip.
 
 | Condition | What the cells do | Use |
 |---|---|---|
@@ -87,7 +145,7 @@ The price is a small mass deficit. Pressure builds up inside the domain, so the 
 ### Results display
 
 - **Fields:** velocity magnitude |u|/U, vorticity ω·L/U, pressure coefficient Cp, u/U and v/U.
-- **Colour map:** ParaView's *Rainbow Uniform* preset by default, with the same 43 control points as ParaView, so the colours match what you see there. The other choice is viridis for unsigned fields with cool-warm for signed ones. With the rainbow, zero of a signed field (vorticity, Cp, u, v) sits in the yellow middle of the map. The page and the scene walls (pipe, bend, step, baffles) are black and the objects you place, tube-bank tubes included, are white, so the coloured flow field is what stands out. Velocity arrows are white with a black outline.
+- **Colour map:** ParaView's *Rainbow Uniform* preset by default, with the same 43 control points as ParaView, so the colours match what you see there. The other choice is viridis for unsigned fields with cool-warm for signed ones. With the rainbow, zero of a signed field (vorticity, Cp, u, v) sits in the yellow middle of the map. The page, the scene walls (pipe, bend, step, baffles) and everything outside a sketched domain are black, and the objects and walls you place or draw, tube-bank tubes included, are white, so the coloured flow field is what stands out. Velocity arrows are white with a black outline.
 - **Contours:** smooth colours, filled contours, or colours with contour lines, with 4 to 32 levels. Signed fields (vorticity, Cp, u, v) round the level count up to an odd number, so zero sits in the middle of a band and no line traces the noise around zero.
 - **Velocity vectors:** off, coarse, medium or fine (about 10, 16 or 24 arrows across H). An arrow is 0.8 sample spacings long at |u| = U and is capped at 1.4 spacings. Arrows below 3 % of U are left out.
 - **Colour range scale:** stretches or squeezes the colour range.
@@ -171,6 +229,12 @@ GPU and CPU solvers agree to about 4·10⁻⁵ U in velocity and 6·10⁻⁶ in 
 - **Stair-stepped walls.** A cell is solid when its centre is inside the shape. Curved and thin surfaces are resolved only to a cell, and an object needs at least about 20 cells across its length for useful forces. The page warns below 12.
 - **Blockage.** The domain is 2.5 H long, and objects sit close to its edges. Free-slip sides reduce the effect but don't remove it.
 - **Inlet flow rate.** It is a few percent low when the pressure rise across the domain is large (see Boundary conditions).
+- **Sketched domains.**
+  - No-slip walls on slanted or curved edges are staircases of cells, with the same accuracy as the curved objects. Free-slip is not offered on sketched edges, because specular reflection only works on grid-aligned walls.
+  - A fixed-velocity inlet on a slanted or curved edge is a staircase too. The velocity points along the edge's normal, but the cells sit on steps, so expect some noise in vorticity right at such an inlet. Grid-aligned inlets are clean.
+  - The flow-rate deficit of the equilibrium inlet grows with the pressure rise behind it. In a nozzle that narrows 2:1 the delivered flow rate was about 11 % below the set value; in a straight channel it was 2 %.
+  - The domain can't be larger than the 2.5 H × H frame, and the grid stays the frame's grid, so a small domain gets few cells. Draw the domain big.
+  - A polygon's reference length is its circumscribed diameter, which is larger than its frontal height, so Cd for a sketched polygon is not comparable with a textbook Cd. A circle, ellipse or rectangle uses the usual length.
 - **No temperature yet.** The heat-exchanger scenes show the flow paths only. A passive temperature field is a possible next step.
 - **The pressure level.** It is set by fixed-pressure edges. With zero-gradient outlets only, the mean pressure can drift slowly.
 
@@ -180,10 +244,11 @@ GPU and CPU solvers agree to about 4·10⁻⁵ U in velocity and 6·10⁻⁶ in 
 index.html            page layout
 css/style.css         styles, dark theme, phone-first layout
 js/config.js          every constant, parameter, scene, object, field and colour map (incl. ParaView's Rainbow Uniform)
-js/geometry.js        shapes, scene walls, edge conditions, sponge → mask and aux arrays
+js/sketch.js          stroke recognition (line, polyline, circle, ellipse, rectangle, polygon), sketched domains, their outlines and link format
+js/geometry.js        shapes, scene walls, edge conditions, sketched domains, sponge → mask and aux arrays
 js/lbm-webgpu.js      WebGPU solver: step, force, vector-sampling and render shaders (WGSL)
 js/lbm-cpu.js         JavaScript solver and renderer with the same equations
-js/app.js             controls, objects panel and dragging, URL hash, main loop, Cd/Cl/St, overlay
+js/app.js             controls, sketch modes, undo, objects panel and dragging, URL hash, main loop, Cd/Cl/St, overlay
 .nojekyll             serve the files as they are on GitHub Pages
 ```
 
@@ -193,10 +258,12 @@ js/app.js             controls, objects panel and dragging, URL hash, main loop,
 
 - WebGPU through Dawn on a software Vulkan driver (lavapipe), compared with the CPU solver for all scenes and edge mixes.
 - The page itself, loaded in jsdom on both backends: scene switching, adding, dragging and removing objects, every boundary condition, contour styles, vectors, grid and backend changes, and the link round trip, all with no script errors.
+- Sketching, in jsdom with simulated pointer strokes on both backends: a rectangle and an elliptical domain, a circle, a triangle, a line and a bent line, role and shape changes, edge conditions, select by tap, drag, delete, undo, and the link round trip of a sketched case.
+- Sketched domains in the CPU solver: a full-frame rectangle, a converging-diverging nozzle, a tilted quadrilateral with a polygon object and a bent wall inside, and a circular domain, all stable, with the flow rate constant along the channel.
 - The validation runs above.
 
 **Not done:**
 
 - No run on a real iPhone or any real GPU, so speed on a phone and Safari's WebGPU behaviour are untested.
-- No real browser engine (Chrome or Safari) rendered the page, so the touch layout and dragging have not been tried by hand.
+- No real browser engine (Chrome or Safari) rendered the page, so the touch layout, drawing and dragging have not been tried by hand. How well real finger strokes are recognised is only tested with synthetic noise.
 - On lavapipe, a software GPU on the CPU, the GPU path ran at about 50 million cell updates per second. A real phone GPU is likely faster, but that is untested.
