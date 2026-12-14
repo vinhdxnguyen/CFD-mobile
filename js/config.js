@@ -56,6 +56,7 @@ LBM.MODEL = {
   spongeTau: 0.9, // relaxation time reached at an outflow edge
   tauWarn: 0.51, // warn when tau0 falls below this
   machWarn: 0.25, // warn when the peak inflow Mach number exceeds this
+  pecletWarn: 2, // FVM: warn when the cell Péclet number U·h/ν exceeds this and Cs is off
   minBodyCellsWarn: 12, // warn when L is resolved by fewer cells than this
   rhoMin: 0.5, // density outside [rhoMin, rhoMax] is treated as divergence
   rhoMax: 1.5,
@@ -71,6 +72,12 @@ LBM.MODEL = {
   vectorMinSpeed: 0.03, // no arrow below this |u|/U (inside solids, dead zones)
   maxSamples: 4096, // upper bound on velocity-vector samples
   cpuBudgetMs: 22, // longest CPU time spent on time steps per animation frame
+  // Finite volume solver (js/lbm-fvm.js): time step dt = min(cfl / (|u|max + |v|max), 0.1 / nu_max, dtMax),
+  // pressure solve to a divergence below tol * U per cell, at most maxIter iterations per step.
+  maxCells: { cpu: 2.5e6, wasm: 1.2e6 }, // memory caps: about 110 B per cell for JavaScript LB, 300 B for FVM
+  fitCrossSeconds: 12, // Auto grid: the flow should cross the domain in about this many seconds
+  fitTestMs: 400, // length of the speed test behind the Auto grid
+  fvm: { cfl: 0.4, dtMax: 4, tol: 1e-4, maxIter: 400, spongeNuMax: 0.03 },
   gpuReadEvery: 4, // read forces and vectors back from the GPU every n frames
   gpuMaxInFlight: 2, // frames of GPU work allowed in the queue
   workgroup: 8, // compute workgroup is workgroup x workgroup threads
@@ -82,6 +89,7 @@ LBM.BACKEND_DEFAULTS = {
   // maxRenderPixels caps the field canvas (canvas pixels, not cells), so the CPU path keeps its frame rate.
   webgpu: { ny: 160, spf: 30, maxRenderPixels: 4e6 },
   cpu: { ny: 96, spf: 10, maxRenderPixels: 5e5 },
+  wasm: { ny: 96, spf: 40, maxRenderPixels: 5e5 }, // finite volume; spf: lattice time units per frame
 };
 
 LBM.FLUIDS = {
@@ -206,7 +214,17 @@ LBM.SKETCH = {
   edgeSnap: 0.04, // domain corners closer than this to the picture's edge move onto it
   domainMinFraction: 0.3, // a new closed shape covering this fraction of the picture defaults to the domain
   arcSegments: 24, // segments per quarter arc of a circular or elliptical domain
-  maxDomainPoints: 40,
+  maxDomainPoints: 64, // most corners of a sketched polygon, polyline or domain
+  joinGap: 0.3, // open strokes join into a closed shape when their ends are closer than this × the shorter stroke
+  joinMin: 0.02, // ... or closer than this (units of H)
+  joinMax: 8, // most strokes joined into one shape
+  edgeGroupDeg: 20, // domain edges that turn less than this from the one before share a boundary condition (arcs)
+  joinExactTol: 0.01, // joined arcs that fit a circle or ellipse this closely (relative residual) become one
+  joinMinArea: 0.01, // a joined loop with area below this × perimeter² is a sliver and is not joined
+  gridSteps: [0.025, 0.05, 0.1, 0.25], // grid spacings to choose from, units of H
+  gridStep: 0.05, // default grid spacing
+  pointArcSegments: 32, // segments of a half ellipse picked from points (a circular arc gets as many per half turn)
+  arcMaxRadius: 60, // an arc whose radius is above this × its chord is drawn as a straight line
   pickRadius: 0.05, // tap distance for picking a shape or a domain edge
   undoDepth: 30,
 };
@@ -273,6 +291,8 @@ LBM.OVERLAY = {
   markerHalo: ['rgba(0,0,0,0.8)', 2], // halo colour and extra width behind selection rings
   markerOther: 'rgba(255,255,255,0.85)', // outlines of shapes that are not selected
   stroke: ['rgba(0,0,0,0.8)', 'rgba(255,255,255,0.95)'], // the stroke being drawn: halo, core
+  grid: 'rgba(255,255,255,0.16)', // sketch grid lines
+  gridMajor: 'rgba(255,255,255,0.38)', // every whole H
   // Domain edges, coloured by their condition (also the swatches in the Boundary conditions panel).
   bc: { velocity: '#3fd0dc', pressure: '#ff8a4c', zerograd: '#ffd84a', noslip: '#ffffff', slip: '#8a94a3', periodic: '#b48cff' },
   // Set-up view (Sketch, Assign and BCs steps, flow off): the lattice cells as the solver will see them.
@@ -297,6 +317,13 @@ LBM.GROUPS = [
   { id: 'model', label: 'Numerics', open: false },
   { id: 'units', label: 'Physical units', open: false },
 ];
+
+LBM.GRID_SIZES = [64, 96, 128, 160, 200, 256, 320, 384, 448, 512, 640, 768, 896, 1024];
+function lbmGridOptions() {
+  var o = { auto: 'Auto (fit this device)' };
+  LBM.GRID_SIZES.forEach(function (n) { o[n] = String(n); });
+  return o;
+}
 
 function lbmOptions(obj, key, skip) {
   var out = {};
@@ -340,7 +367,13 @@ function lbmEdgeParams() {
  *     units     physical-unit readout only
  *   when: show the control only if this returns true
  */
+LBM.METHODS = {
+  lb: { label: 'Lattice Boltzmann (LB)', short: 'LB' },
+  fvm: { label: 'Finite volume (FVM, WebAssembly)', short: 'FVM' },
+};
+
 LBM.PARAMS = [
+  { key: 'method', group: 'scene', type: 'select', label: 'Solver method', options: lbmOptions(LBM.METHODS, 'label'), def: 'lb', apply: 'reset' },
   { key: 'scene', group: 'scene', type: 'select', label: 'Scene', options: lbmOptions(LBM.SCENES, 'label'), def: 'external', apply: 'scene' },
   { key: 'Re', group: 'scene', type: 'log', label: 'Reynolds number Re = U·L/ν', min: 10, max: 20000, def: 100, apply: 'live', sig: 3 },
   { key: 'profile', group: 'scene', type: 'select', label: 'Profile at fixed-velocity edges', options: { uniform: 'Uniform', parabolic: 'Parabolic (mean = set velocity)' }, def: 'uniform', apply: 'geometry' },
@@ -354,12 +387,14 @@ LBM.PARAMS = [
   { key: 'contrast', group: 'display', type: 'log', label: 'Colour range scale', min: 0.25, max: 4, def: 1, apply: 'display', sig: 2 },
   { key: 'spf', group: 'display', type: 'range', label: 'Time steps per frame (0 = auto)', min: 0, max: 120, step: 1, def: 0, apply: 'none' },
 
-  { key: 'uLB', group: 'model', type: 'range', label: 'Lattice reference speed U (Ma = U·√3)', min: 0.02, max: 0.15, step: 0.005, def: 0.08, apply: 'live' },
+  { key: 'uLB', group: 'model', type: 'range', label: 'Lattice reference speed U (Ma = U·√3)', min: 0.02, max: 0.15, step: 0.005, def: 0.08, apply: 'live',
+    when: function (p) { return p.method !== 'fvm'; } },
   { key: 'cs', group: 'model', type: 'range', label: 'Smagorinsky constant Cs (0 = off)', min: 0, max: 0.2, step: 0.01, def: 0.1, apply: 'live' },
   { key: 'sponge', group: 'model', type: 'check', label: 'Sponge layer at outflow edges', def: true, apply: 'geometry' },
   { key: 'ny', group: 'model', type: 'select', label: 'Grid height H in cells (length = 2.5 H)',
-    options: { auto: 'Auto', 64: '64', 96: '96', 128: '128', 160: '160', 200: '200', 256: '256' }, def: 'auto', apply: 'reset' },
-  { key: 'backend', group: 'model', type: 'select', label: 'Compute backend', options: { auto: 'Auto (WebGPU if available)', webgpu: 'WebGPU (GPU)', cpu: 'JavaScript (CPU)' }, def: 'auto', apply: 'reset' },
+    options: lbmGridOptions(), def: 'auto', apply: 'reset' },
+  { key: 'backend', group: 'model', type: 'select', label: 'Compute backend', options: { auto: 'Auto (WebGPU if available)', webgpu: 'WebGPU (GPU)', cpu: 'JavaScript (CPU)' }, def: 'auto', apply: 'reset',
+    when: function (p) { return p.method !== 'fvm'; } },
 
   { key: 'fluid', group: 'units', type: 'select', label: 'Fluid', options: lbmOptions(LBM.FLUIDS, 'label'), def: 'water', apply: 'units' },
   { key: 'Lphys', group: 'units', type: 'log', label: 'Physical reference length L', unit: 'm', min: 0.001, max: 10, def: 0.05, apply: 'units', sig: 2 },

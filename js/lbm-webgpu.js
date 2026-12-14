@@ -200,11 +200,35 @@
 
   function WebGPUSolver() {}
 
+  /* The adapter and its real limits (the device defaults cap storage buffers at 128 MiB).
+   * The largest buffer holds 9 populations per cell (36 bytes). */
+  var adapterPromise = null;
+  function getAdapter() {
+    if (!adapterPromise) {
+      adapterPromise = (async function () {
+        if (!navigator.gpu) throw new Error('navigator.gpu is missing');
+        var a = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+        if (!a) throw new Error('no WebGPU adapter was found');
+        return a;
+      })();
+      adapterPromise.catch(function () { adapterPromise = null; });
+    }
+    return adapterPromise;
+  }
+  WebGPUSolver.probe = async function () {
+    var a = await getAdapter(), lim = a.limits;
+    var maxBuf = Math.min(lim.maxStorageBufferBindingSize, lim.maxBufferSize);
+    return { maxBuffer: maxBuf, maxCells: Math.floor(maxBuf / 36) };
+  };
+
   WebGPUSolver.create = async function (canvas, nx, ny) {
-    if (!navigator.gpu) throw new Error('navigator.gpu is missing');
-    var adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-    if (!adapter) throw new Error('no WebGPU adapter was found');
-    var device = await adapter.requestDevice();
+    var adapter = await getAdapter(), lim = adapter.limits;
+    adapterPromise = null; // an adapter gives one device; the next solver asks for a fresh one
+    var need = 36 * nx * ny;
+    if (need > Math.min(lim.maxStorageBufferBindingSize, lim.maxBufferSize)) throw new Error('the grid needs more GPU memory than this device allows');
+    var device = await adapter.requestDevice({
+      requiredLimits: { maxStorageBufferBindingSize: lim.maxStorageBufferBindingSize, maxBufferSize: lim.maxBufferSize },
+    });
     var s = new WebGPUSolver();
     device.pushErrorScope('validation');
     s._init(device, canvas, nx, ny);
@@ -215,7 +239,7 @@
 
   WebGPUSolver.prototype._init = function (device, canvas, nx, ny) {
     var B = GPUBufferUsage, self = this;
-    this.backend = 'webgpu';
+    this.backend = 'webgpu'; this.method = 'lb';
     this.device = device; this.nx = nx; this.ny = ny; this.N = nx * ny;
     this.lost = null;
     device.lost.then(function (info) { self.lost = info || { message: 'device lost' }; });
@@ -422,4 +446,5 @@
 
   WebGPUSolver.shaders = { step: stepWGSL, force: forceWGSL, sample: sampleWGSL, render: renderWGSL };
   L.WebGPUSolver = WebGPUSolver;
+  WebGPUSolver.prototype.sync = function () { return this.device.queue.onSubmittedWorkDone(); };
 })(window.LBM);

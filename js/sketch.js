@@ -435,7 +435,7 @@
     else if (f.kind === 'rect') d = { kind: 'poly', pts: rectCorners(f).map(function (p) { return [r4(p[0]), r4(p[1])]; }) };
     else if (f.kind === 'polygon') d = { kind: 'poly', pts: f.pts.map(function (p) { return [r4(p[0]), r4(p[1])]; }) };
     else return null;
-    return L.defaultDomainBcs(L.snapDomain(d));
+    return L.defaultDomainBcs(f.exact ? d : L.snapDomain(d)); // exact outlines (from picked points) stay as drawn
   };
 
   L.defaultDomainBcs = function (d) {
@@ -462,7 +462,18 @@
     if (d.kind === 'poly') {
       pts = d.pts.map(function (p) { return p.slice(); });
       if (polyArea(pts) < 0) pts.reverse();
-      for (var i = 0; i < pts.length; i++) eg.push(i);
+      // One group per side: an edge that turns less than K.edgeGroupDeg from the one before it (the
+      // segments of an arc) stays in that edge's group. With such smooth vertices, the outline starts
+      // at the first corner so no side is split; without them every edge is its own group.
+      var np = pts.length, turnAt = function (i) { return turn(pts[(i - 1 + np) % np], pts[i], pts[(i + 1) % np]); };
+      var start = -1, smooth = false;
+      for (var s0 = 0; s0 < np; s0++) { if (turnAt(s0) < K.edgeGroupDeg) smooth = true; else if (start < 0) start = s0; }
+      if (smooth && start > 0) pts = pts.slice(start).concat(pts.slice(0, start));
+      var gcur = 0;
+      for (var i = 0; i < np; i++) {
+        if (i && turnAt(i) >= K.edgeGroupDeg) gcur++;
+        eg.push(gcur);
+      }
     } else {
       var n = K.arcSegments * 4, ca = Math.cos(d.ang), sa = Math.sin(d.ang);
       pts = [];
@@ -503,6 +514,138 @@
       if ((v[i][1] > y) !== (v[j][1] > y) && x < ((v[j][0] - v[i][0]) * (y - v[i][1])) / (v[j][1] - v[i][1]) + v[i][0]) inside = !inside;
     }
     return inside;
+  };
+
+  /* ---------- grid, picked points and arcs ---------- */
+
+  /* Nearest grid node to p (units of H), inside the picture. The right edge (X = aspect) is a node too. */
+  L.snapToGrid = function (p, step) {
+    var A = M.aspect;
+    var s = function (v, hi) {
+      var q = Math.round(v / step) * step;
+      if (Math.abs(v - hi) < Math.abs(v - q)) q = hi;
+      return r4(Math.min(hi, Math.max(0, q)));
+    };
+    return [s(p[0], A), s(p[1], 1)];
+  };
+
+  /* A fitted shape with its key points moved onto the grid: line ends, polyline and polygon
+   * corners, the corners of an axis-aligned rectangle, the centre of a circle or ellipse. */
+  L.snapFit = function (f, step) {
+    var sn = function (p) { return L.snapToGrid(p, step); };
+    if (f.kind === 'line') { f.a = sn(f.a); f.b = sn(f.b); }
+    else if (f.kind === 'polyline' || f.kind === 'polygon') f.pts = f.pts.map(sn);
+    else if (f.kind === 'circle' || f.kind === 'ellipse') { var c = sn([f.cx, f.cy]); f.cx = c[0]; f.cy = c[1]; }
+    else if (f.kind === 'rect') {
+      var q = Math.abs(Math.sin(2 * f.ang)) < 1e-6;
+      if (q) {
+        var sw = Math.abs(Math.sin(f.ang)) > 0.5, w = sw ? f.h : f.w, h = sw ? f.w : f.h;
+        var lo = sn([f.cx - w / 2, f.cy - h / 2]), hi = sn([f.cx + w / 2, f.cy + h / 2]);
+        if (hi[0] > lo[0] && hi[1] > lo[1]) { f.cx = (lo[0] + hi[0]) / 2; f.cy = (lo[1] + hi[1]) / 2; f.w = hi[0] - lo[0]; f.h = hi[1] - lo[1]; f.ang = 0; }
+      } else { var cc = sn([f.cx, f.cy]); f.cx = cc[0]; f.cy = cc[1]; }
+    }
+    return f;
+  };
+
+  /* The circular arc from a to b through m, as points from a to b, or null when the three are
+   * (nearly) on one line. */
+  L.arcThrough = function (a, m, b) {
+    var ax = a[0], ay = a[1], mx = m[0], my = m[1], bx = b[0], by = b[1];
+    var d = 2 * (ax * (my - by) + mx * (by - ay) + bx * (ay - my)), chord = dist(a, b);
+    if (!(chord > 0) || Math.abs(d) < 1e-9) return null;
+    var a2 = ax * ax + ay * ay, m2 = mx * mx + my * my, b2 = bx * bx + by * by;
+    var ux = (a2 * (my - by) + m2 * (by - ay) + b2 * (ay - my)) / d, uy = (a2 * (bx - mx) + m2 * (ax - bx) + b2 * (mx - ax)) / d;
+    var r = Math.hypot(ax - ux, ay - uy);
+    if (r > K.arcMaxRadius * chord) return null;
+    var two = 2 * Math.PI, mod = function (v) { return ((v % two) + two) % two; };
+    var t0 = Math.atan2(ay - uy, ax - ux), t1 = Math.atan2(by - uy, bx - ux), tm = Math.atan2(my - uy, mx - ux);
+    var s1 = mod(t1 - t0), sweep = mod(tm - t0) < s1 ? s1 : s1 - two;
+    var n = Math.max(6, Math.min(K.maxDomainPoints - 1, Math.ceil((Math.abs(sweep) / Math.PI) * K.pointArcSegments)));
+    var out = [a.slice()];
+    for (var k = 1; k < n; k++) { var t = t0 + (sweep * k) / n; out.push([r4(ux + r * Math.cos(t)), r4(uy + r * Math.sin(t))]); }
+    out.push(b.slice());
+    return out;
+  };
+
+  /* Half an ellipse with the chord a-b as one axis; the other semi-axis is the distance of m from
+   * the chord, on m's side. Points from a to b, or null when m is on the chord. */
+  L.halfEllipse = function (a, m, b) {
+    var cx = (a[0] + b[0]) / 2, cy = (a[1] + b[1]) / 2, ux = (b[0] - a[0]) / 2, uy = (b[1] - a[1]) / 2, len = Math.hypot(ux, uy);
+    if (!(len > 0)) return null;
+    var nx = -uy / len, ny = ux / len, h = (m[0] - cx) * nx + (m[1] - cy) * ny;
+    if (Math.abs(h) < 0.01 * len) return null;
+    var n = K.pointArcSegments, out = [a.slice()];
+    for (var k = 1; k < n; k++) {
+      var t = (Math.PI * k) / n;
+      out.push([r4(cx - ux * Math.cos(t) + nx * h * Math.sin(t)), r4(cy - uy * Math.cos(t) + ny * h * Math.sin(t))]);
+    }
+    out.push(b.slice());
+    return out;
+  };
+
+  /*
+   * Join open paths whose ends nearly meet into one closed outline, so four rough strokes that
+   * do not quite touch make a rectangle. paths: [{ pts }] (each an open path, in order); first:
+   * the path that must be in the loop (the newest stroke). Two ends meet when they are closer than
+   * K.joinGap × the shorter path (at least K.joinMin), or when the lines through the two end
+   * segments cross that close to both ends (strokes that overshoot or stop short of a corner).
+   * The corner is then that crossing, else the middle of the gap.
+   * Returns { idx: path indices in loop order, pts: closed outline without a repeated point,
+   * straight: every path is a straight segment } or null.
+   */
+  L.joinPaths = function (paths, first) {
+    var lens = paths.map(function (p) { return pathLength(p.pts); });
+    function junction(p, lp, q, lq) {
+      var pe = p[p.length - 1], p0 = p[p.length - 2], qs = q[0], q1 = q[1];
+      var tol = Math.max(K.joinMin, K.joinGap * Math.min(lp, lq)), d = dist(pe, qs);
+      var dx = pe[0] - p0[0], dy = pe[1] - p0[1], ex = q1[0] - qs[0], ey = q1[1] - qs[1];
+      var cr = dx * ey - dy * ex, nd = Math.hypot(dx, dy) * Math.hypot(ex, ey);
+      if (nd > 0 && Math.abs(cr) > 0.25 * nd) { // the end segments meet at more than about 15°
+        var t = ((qs[0] - pe[0]) * ey - (qs[1] - pe[1]) * ex) / cr, I = [pe[0] + t * dx, pe[1] + t * dy];
+        var g = Math.max(dist(I, pe), dist(I, qs));
+        if (g <= tol) return { pt: I, gap: g };
+      }
+      return d <= tol ? { pt: [(pe[0] + qs[0]) / 2, (pe[1] + qs[1]) / 2], gap: d } : null;
+    }
+    var best = null, maxN = Math.min(K.joinMax, paths.length);
+    function close(chain) {
+      var a = chain[chain.length - 1], b = chain[0];
+      var j = junction(a.pts, lens[a.i], b.pts, lens[b.i]);
+      if (!j) return;
+      var js = chain.map(function (c, k) { return k ? c.jIn : j; }), score = Math.max.apply(null, js.map(function (x) { return x.gap; }));
+      if (best && score >= best.score) return;
+      var pts = [];
+      chain.forEach(function (c, k) {
+        pts.push(js[k].pt);
+        for (var m = 1; m < c.pts.length - 1; m++) pts.push(c.pts[m]);
+      });
+      var per = pts.reduce(function (s, p, k) { return s + dist(p, pts[(k + 1) % pts.length]); }, 0);
+      if (Math.abs(polyArea(pts)) < K.joinMinArea * per * per) return; // a sliver, not a loop
+      pts = pts.map(function (p) { return [r4(p[0]), r4(p[1])]; }).filter(function (p, k, v) { return dist(p, v[(k + 1) % v.length]) > 1e-4; });
+      if (pts.length < 3) return;
+      best = { score: score, idx: chain.map(function (c) { return c.i; }), pts: pts };
+    }
+    function dfs(chain, used) {
+      if (chain.length >= 2) close(chain);
+      if (chain.length >= maxN) return;
+      var tail = chain[chain.length - 1];
+      for (var i = 0; i < paths.length; i++) {
+        if (used[i]) continue;
+        [paths[i].pts, paths[i].pts.slice().reverse()].forEach(function (q) {
+          var j = junction(tail.pts, lens[tail.i], q, lens[i]);
+          if (!j) return;
+          used[i] = true;
+          dfs(chain.concat([{ i: i, pts: q, jIn: j }]), used);
+          used[i] = false;
+        });
+      }
+    }
+    if (!paths[first] || paths[first].pts.length < 2) return null;
+    var used = {}; used[first] = true;
+    dfs([{ i: first, pts: paths[first].pts }], used);
+    if (!best) return null;
+    best.straight = best.idx.every(function (i) { return paths[i].pts.length === 2; });
+    return best;
   };
 
   /* ---------- domain in the URL hash: kind:numbers:conditions ---------- */

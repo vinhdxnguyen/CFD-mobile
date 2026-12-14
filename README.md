@@ -1,12 +1,24 @@
 # Pocket Flow 2D
 
-A phone-friendly 2D flow simulator that runs entirely in the browser. It solves the lattice Boltzmann equations on the GPU through WebGPU, and falls back to plain JavaScript on the CPU where WebGPU is missing. You sketch the flow domain and the obstacles with a finger (or start from a preset scene), set a boundary condition on each edge, and watch contours of |u|, vorticity, pressure or a velocity component, with velocity vectors on top, plus Cd, Cl and the Strouhal number.
+A phone-friendly 2D flow simulator that runs entirely in the browser, with two solver methods for the same cases:
+
+- **Lattice Boltzmann (LB):** D2Q9 BGK on the GPU through WebGPU, with a plain JavaScript fallback on the CPU.
+- **Finite volume (FVM):** incompressible Navier–Stokes on a staggered grid with a projection method and a multigrid-preconditioned pressure solve, written in Rust and compiled to WebAssembly.
+
+Pick the method under **Scene → Solver method**. You sketch the flow domain and the obstacles with a finger (or start from a preset scene), set a boundary condition on each edge, and watch contours of |u|, vorticity, pressure or a velocity component, with velocity vectors on top, plus Cd, Cl and the Strouhal number.
 
 It is meant for trends: what happens to the wake when Re doubles, how a tube bank redistributes the flow, what an outlet condition does. It is not meant for design numbers.
 
 ## Running and deploying
 
-There is no build step and no backend. The page is static HTML, CSS and classic `<script>` files, so it also opens straight from disk (`file://`).
+There is no backend, and the page needs no build step to run. It is static HTML, CSS and classic `<script>` files, so it also opens straight from disk (`file://`). The WebAssembly module of the finite volume solver is already in `js/fvm-wasm.js`, as base64 text, so it loads from disk too.
+
+To rebuild that module after changing the Rust source (needs Rust and its WebAssembly target):
+
+```sh
+rustup target add wasm32-unknown-unknown
+sh fvm/build.sh          # writes js/fvm-wasm.js
+```
 
 To publish on GitHub Pages:
 
@@ -16,7 +28,7 @@ To publish on GitHub Pages:
 
 The `.nojekyll` file tells Pages to serve the files as they are.
 
-**Copy link** stores the whole case in the address: the scene, every changed setting, the object list and a sketched domain with its edge conditions. A colleague who opens the link gets the same case. Adding `?backend=cpu` to the address forces the JavaScript solver.
+**Copy link** stores the whole case in the address: the scene, the solver method, every changed setting, the object list and a sketched domain with its edge conditions. A colleague who opens the link gets the same case. Adding `?backend=cpu` to the address forces the JavaScript LB solver.
 
 ## Browser support
 
@@ -25,11 +37,38 @@ The `.nojekyll` file tells Pages to serve the files as they are.
 | Safari on iOS / iPadOS 26 and macOS Tahoe 26 | WebGPU |
 | Chrome and Edge 113+ on desktop, Chrome 121+ on Android | WebGPU |
 | Firefox 141+ on Windows | WebGPU |
-| Older iOS (18 and earlier), other browsers | JavaScript fallback on a coarser grid (240×96) |
+| Older iOS (18 and earlier), other browsers | JavaScript fallback on a coarser grid |
+
+The finite volume solver needs only WebAssembly, which every current browser has (Safari since iOS 11).
 
 Sources: [web.dev, WebGPU in all major browsers](https://web.dev/blog/webgpu-supported-major-browsers), [WebGPU implementation status](https://github.com/gpuweb/gpuweb/wiki/Implementation-Status).
 
-The badge at the top of the page shows which backend and grid are running.
+The badge at the top of the page shows which method, backend and grid are running, for example *FVM · WebAssembly · 240×96*.
+
+## Two methods, one case
+
+Both methods solve the **same cases**: every scene, sketched domain, object and boundary condition works with either, and switching the method keeps the case and restarts the flow. That way the methods can be compared on one case, which is the point of having both. One case layer (`js/geometry.js`) turns the case into one set of cell arrays, and each solver reads those.
+
+| | Lattice Boltzmann | Finite volume |
+|---|---|---|
+| Equations | weakly compressible (Ma = U√3) | incompressible |
+| Runs on | WebGPU, or JavaScript | WebAssembly (one CPU core) |
+| Time step | one lattice step | adaptive, CFL 0.4 (several lattice steps) |
+| Pressure | from density, with acoustic waves | Poisson solve each step, no waves |
+| Inlet flow rate | a few percent low (equilibrium inlet), much lower when the pressure rise is large | exact |
+| Good for | fast, explicit, very large grids on a GPU | pressure-driven internal flows, exact mass balance |
+
+### Solver interface and grid size per device
+
+All solvers share one interface (`js/solvers.js`): set the geometry and the parameters, reset, advance a frame, read the forces and the velocity samples. The page never asks which solver runs. A new one, for example FVM on WebGPU, is one more entry in the registry.
+
+With **Grid height** on **Auto (fit this device)**, the grid is sized for the device:
+
+1. Each backend reports how many cells fit: the GPU's real buffer limits (`maxStorageBufferBindingSize`), or a memory cap for JavaScript (2.5 M cells) and WebAssembly (1.2 M cells).
+2. A short speed test (0.4 s) measures cell updates per second.
+3. The grid is the largest of 64, 96, 128, … 1024 cells across H on which the flow crosses the domain in about 12 s, within the memory limit.
+
+The result is kept in the browser, so the test runs once per device and method. A fixed grid can still be chosen from the same list; a grid that does not fit is lowered, with a note.
 
 ## What you can set
 
@@ -38,7 +77,9 @@ The badge at the top of the page shows which backend and grid are running.
 Under the picture there are four steps, **1 Sketch · 2 Assign · 3 BCs · 4 Solve**, and the buttons **New sketch**, **Undo** and **Delete**. A step shows ✓ once it is done. In steps 1 to 3 the solver is stopped and the picture is a set-up view of the lattice: fluid cells grey, cells outside the domain and scene walls black, objects and sketched walls white, and boundary cells in their condition's colour. Press **Solve** (step 4, or the Solve button) to start the flow from rest. Going back to steps 1 to 3 stops the solver and clears the field and the Cd/Cl history.
 
 - **New sketch** clears the picture (custom scene, no shapes, no domain) and opens step 1. Undo brings the old case back.
-- **1 Sketch:** draw one shape per stroke. When you lift your finger, the stroke is fitted and snapped to a shape (see *How strokes are recognised* below). What it becomes by default depends on the shape:
+- **1 Sketch:** a row of tools sits under the steps: **Freehand** or **Points**, **Grid** and **Snap** with the grid spacing (0.025, 0.05, 0.1 or 0.25 H). See *Sketch tools* below.
+
+  With **Freehand**, draw one shape per stroke. When you lift your finger, the stroke is fitted and snapped to a shape (see *How strokes are recognised* below). What it becomes by default depends on the shape:
   - a closed shape that covers at least 30 % of the picture, or touches two of its sides, becomes the **flow domain** (and the scene switches to *Custom sketch*);
   - a smaller closed shape becomes a **solid object**, whose force counts in Cd and Cl;
   - an open stroke (a line or a bent line) becomes a **wall**: solid, drawn white, but its force is not counted.
@@ -51,9 +92,24 @@ Under the picture there are four steps, **1 Sketch · 2 Assign · 3 BCs · 4 Sol
 - The preset scenes stay as templates. Pick one, then draw on top of it: drawn objects join the scene's objects, and drawing a domain switches to *Custom sketch* and keeps the objects.
 - The domain lives in the picture's 2.5 H × H frame; anything outside the domain is wall. Domain corners within 0.04 H of the frame are moved onto it.
 
+#### Sketch tools
+
+- **Grid** shows grid lines over the picture, brighter every whole H. **Snap** moves points onto the nearest grid node, and turns the grid on. The tool settings are kept in the browser.
+- **Points:** tap two points. A row then asks what to make of them: **Line**, **Circle arc** or **Elliptic arc** (or Cancel).
+  - **Line** joins the two points.
+  - **Circle arc:** drag to a point the arc should pass through, then lift your finger. The arc is the circle through the three points, from the first point to the second.
+  - **Elliptic arc:** half an ellipse whose one axis is the line between the two points. Drag sideways to set how far it bulges (the other semi-axis), then lift your finger.
+
+  Each piece is a wall at first. With a mouse, the point under the pointer is shown before you click.
+- **Joining open pieces into a closed shape.** When a new line, bent line or arc ends near the ends of other open pieces, so that together they close a loop, they are joined into one closed shape. Two ends meet when they are closer than 0.3 × the shorter piece, or when the lines through the last segments of the two pieces cross that close to both ends. So four rough strokes that stop short of the corners or overshoot them make a **rectangle**, and two half circles make a circle. The corner is where the two end segments cross, or the middle of the gap when they run nearly parallel.
+  - Rough freehand strokes take the shape the recogniser finds for the joined outline (rectangle, circle, ellipse or polygon).
+  - Pieces made with **Points** keep their exact outline: four lines with right angles make a rectangle, two arcs of one circle make that circle, and anything else, such as a channel with an elliptic bump, stays a polygon with the arcs in it.
+  - The joined shape gets its role like any closed stroke (domain, or solid object). **Undo** gives back the separate pieces.
+- **Snap with Freehand** moves the key points of a recognised shape onto the grid: line ends, polygon corners, the corners of an axis-aligned rectangle, the centre of a circle or ellipse.
+
 **Default conditions of a new domain.** The edge (or arc) facing furthest upstream, −x, is a fixed-velocity inlet, the one facing furthest downstream is a fixed-pressure outlet at Cp = 0, and the rest are no-slip walls. Change them under **Boundary conditions**, which lists one entry per domain edge when a domain is sketched, coloured as on the picture in the set-up steps: cyan for velocity, orange for pressure, yellow for zero gradient, white for no-slip.
 
-**Edge groups.** A rectangle or polygon has one condition per straight edge. A circle or ellipse has four arcs, each a quarter of the outline centred on its right, top, left and bottom (in the ellipse's own axes).
+**Edge groups.** A rectangle or polygon has one condition per straight edge. Where the outline turns by less than 20° from one edge to the next, as along a drawn arc, those edges share one condition, so an arc is one group. A circle or ellipse has four arcs, each a quarter of the outline centred on its right, top, left and bottom (in the ellipse's own axes).
 
 #### How strokes are recognised
 
@@ -73,7 +129,7 @@ In tests with synthetic noisy strokes (lines, a V, circles, rotated ellipses and
 
 #### How a sketched domain becomes lattice boundary conditions
 
-The domain is rasterised once, in JavaScript, into the same mask and aux arrays that the scenes use, so the CPU and GPU solvers see identical cells.
+The domain is rasterised once, in JavaScript, into the same mask and aux arrays that the scenes use, so all solvers (LB on CPU or GPU, and FVM) see identical cells. The steps below are written for LB; the finite volume solver reads the same cells as described under *Finite volume model*.
 
 1. A cell whose centre lies outside the outline (even-odd rule), and every cell of the outermost ring of the grid, is a wall cell. Curved outlines are polygons of 24 segments per quarter arc.
 2. Objects are filled in, but only on fluid cells, so an object that overlaps the outline is cut by it.
@@ -129,6 +185,8 @@ Any object can be a **wall** instead of a solid object (Use as, under the pictur
 
 Each edge (left, right, bottom, top) takes one of the conditions in the table below. In the U-bend the left edge is split into two halves with their own conditions. A sketched domain replaces the four edges with its own (see *How a sketched domain becomes lattice boundary conditions*); it offers fixed velocity, fixed pressure, zero gradient and no-slip.
 
+The table describes the lattice Boltzmann treatment. The finite volume treatment of the same cells is under *Finite volume model*.
+
 | Condition | What the cells do | Use |
 |---|---|---|
 | Fixed velocity | equilibrium populations at ρ = 1 and the set velocity (uniform or parabolic, mean = set value) | inlet |
@@ -155,7 +213,7 @@ The price is a small mass deficit. Pressure builds up inside the domain, so the 
 - **Sharpness:** the field canvas is sized to the screen's real pixels (displayed width × devicePixelRatio, up to 8 pixels per cell), so the browser never stretches it. Inside each cell the field is interpolated bilinearly, and solid cells are drawn as sharp blocks.
 - The chart shows Cd and Cl over the last 40 convective times. The read-outs average over the last 20.
 
-## Model
+## Lattice Boltzmann model
 
 All numbers below live in `js/config.js` (`LBM.MODEL`, `LBM.PARAMS`, `LBM.SCENES`, `LBM.OBJECTS`). Both solvers and the renderers read them from there.
 
@@ -211,7 +269,53 @@ $$\mathbf F = \sum_{\mathbf x_f}\sum_{i:\ \mathbf x_f - \mathbf c_i \in \text{ob
 - **Cd and Cl** are $C_{d,l} = F_{x,y}/(\tfrac12\rho_0U^2L)$. Only objects count, not scene walls.
 - **Strouhal number** is St = fL/U. f comes from upward crossings of the lift, smoothed over 0.3 L/U and counted with ±½ rms hysteresis. Below a smoothed lift rms of 0.05 no St is shown, because there is no shedding.
 
+## Finite volume model
+
+`fvm/src/lib.rs` and `fvm/src/mg.rs` (Rust, compiled to WebAssembly). It works in the same units as the LB solver (cell size h = 1, the same U and ν = UL/Re), so the page reuses the renderer, the colour scales and the Cd, Cl and Cp formulas.
+
+### Grid and time stepping
+
+Incompressible Navier–Stokes on a staggered (MAC) grid: pressure at cell centres, u and v on the cell faces. A projection method advances each step:
+
+$$\mathbf u^* = \mathbf u^n + \Delta t\left[\left(1+\tfrac r2\right)\mathbf H^n - \tfrac r2\,\mathbf H^{n-1}\right], \qquad \mathbf H = -\nabla\cdot(\mathbf u\mathbf u) + \nabla\cdot(\nu_{eff}\nabla\mathbf u), \qquad r = \Delta t^n/\Delta t^{n-1}$$
+
+$$\nabla^2 p = \nabla\cdot\mathbf u^*/\Delta t, \qquad \mathbf u^{n+1} = \mathbf u^* - \Delta t\,\nabla p$$
+
+- **Time integration:** second-order Adams–Bashforth with a variable step (forward Euler on the first step).
+- **Advection:** conservative, with the van Leer TVD limiter on the face values (first order next to reflecting walls).
+- **Diffusion:** five-point Laplacian with $\nu_{eff} = \nu + \nu_{sponge}s^2 + (C_s\Delta)^2|S|$: the same Smagorinsky model and outflow sponge as LB (the sponge viscosity matches the LB sponge, capped at 0.03).
+- **Time step:** $\Delta t = \min\left(0.4/(|u|+|v|)_{max},\ 0.1/\nu_{max},\ 4\right)$, growing by at most 20 % per step. The page advances by a set amount of lattice time per frame, so both methods show the same t·U/L.
+- **Pressure:** kinematic. It is shown as $C_p = p/(\tfrac12U^2)$, the same scale as LB.
+
+### Pressure solve
+
+Conjugate gradients on the fluid cells, preconditioned by one V-cycle of an aggregation multigrid:
+
+- **Aggregates:** 2×2 blocks of cells, split where the cells are not connected (across a thin wall). Coarse operators are Galerkin products. Levels stop at 64 unknowns, solved exactly by Cholesky.
+- **Smoother:** one forward and one backward Gauss–Seidel sweep, so the preconditioner is symmetric. The coarse correction is scaled by 1.8.
+- **Stop:** when the largest residual is below 10⁻⁴ U/Δt; the last pressure is the starting guess.
+- Fixed-pressure cells are Dirichlet conditions. A region with no fixed pressure gets one pinned cell.
+
+Against incomplete Cholesky this cut the iterations per step 5 to 10 times (cylinder 15.7 → 1.9, baffled channel 45 → 4.5) and the run time 2.5 to 3.5 times. At 640×256 it stays at about 3 iterations per step.
+
+### Boundary conditions
+
+The FVM solver reads the same cell types as LB:
+
+| Cell | Finite volume treatment |
+|---|---|
+| Solid (object, wall) | no-slip, the wall halfway between cell centres (ghost velocity −u) |
+| Fixed velocity | face velocity fixed at U × profile × the edge's inward normal |
+| Fixed pressure | p fixed at Cp·½U² in the cell, the face velocity follows from the pressure solve |
+| Zero gradient | the outflow face velocity copies the face inside; with no fixed pressure anywhere, the outflow is scaled so mass is conserved |
+| Free-slip box edge | mirrored tangential velocity, zero normal velocity |
+| Periodic box edge | wraps around |
+
+Forces on objects are the pressure and viscous shear on every fluid–object face, integrated over each frame.
+
 ## Validation
+
+### Lattice Boltzmann
 
 All runs on the CPU solver: 400×160 grid, U = 0.08, Cs = 0.1, averaged over the last 20 L/U. External flow uses free-slip side walls, so there is blockage.
 
@@ -224,6 +328,17 @@ All runs on the CPU solver: 400×160 grid, U = 0.08, Cs = 0.1, averaged over the
 
 GPU and CPU solvers agree to about 4·10⁻⁵ U in velocity and 6·10⁻⁶ in density after 300 steps, in all six scenes and with periodic, zero-gradient, slip and pressure-driven edge mixes.
 
+### Finite volume, and the two methods side by side
+
+| Case | FVM | LB | Reference |
+|---|---|---|---|
+| Pipe, Re 50, H = 64 cells | flow rate 1.000 of set, u_max/U 1.50, Cp drop 0.61 per 2.5 H | flow rate about 4 % low | Poiseuille: u_max/U 1.5, Cp drop 0.59 |
+| Cylinder, Re 100, D = 0.2 H, H = 96 cells, t·U/D = 30 | Cd 1.63, St 0.196 | Cd 1.66 | the same blockage in both |
+| Cylinder with a zero-gradient outlet | Cd 1.58, flow rate 1.000 | | |
+| Backward-facing step, U-bend, tube bank, baffled channel | stable in all, flow rate conserved along the channel | | |
+
+**One difference worth knowing.** In the baffled channel the LB equilibrium inlet delivered only about 44 % of the set flow rate (the pressure rise across three baffles is large, Cp up to about 15), while the FVM inlet delivers exactly the set flow. So the two methods disagree strongly on that case, and FVM is the one to trust for flow rates and pressure drops of strongly throttled internal flows. In the tube bank, LB's flow rate was 0.76 to 0.80 of the set value and its Cd (44.8) is lower than FVM's (62).
+
 ## Limits
 
 - **2D, laminar or LES-like.** Real flows past bluff bodies are 3D above Re ≈ 190 (cylinder). Above a few thousand, the results here are a smoothed 2D picture, not turbulence.
@@ -231,13 +346,16 @@ GPU and CPU solvers agree to about 4·10⁻⁵ U in velocity and 6·10⁻⁶ in 
 - **τ close to ½.** Viscosity is set by τ. High Re on a coarse grid pushes τ towards ½, where BGK becomes unstable. Smagorinsky then adds viscosity, so the effective Re is lower than the set Re.
 - **Stair-stepped walls.** A cell is solid when its centre is inside the shape. Curved and thin surfaces are resolved only to a cell, and an object needs at least about 20 cells across its length for useful forces. The page warns below 12.
 - **Blockage.** The domain is 2.5 H long, and objects sit close to its edges. Free-slip sides reduce the effect but don't remove it.
-- **Inlet flow rate.** It is a few percent low when the pressure rise across the domain is large (see Boundary conditions).
+- **Inlet flow rate (LB).** It is a few percent low when the pressure rise across the domain is moderate, and much lower in strongly throttled channels (see Boundary conditions and the FVM comparison). The finite volume inlet is exact.
+- **Finite volume speed.** FVM runs on one CPU core in WebAssembly. Each step costs more than an LB step but covers several lattice time units, so at the same grid it took about 1.6 times as long as the JavaScript LB solver for the same flow time (cylinder at 240×96: 12.8 s against 8.1 s for t·U/D = 30, in Node), and much longer than LB on a GPU. The Auto grid takes that into account.
 - **Sketched domains.**
   - No-slip walls on slanted or curved edges are staircases of cells, with the same accuracy as the curved objects. Free-slip is not offered on sketched edges, because specular reflection only works on grid-aligned walls.
   - A fixed-velocity inlet on a slanted or curved edge is a staircase too. The velocity points along the edge's normal, but the cells sit on steps, so expect some noise in vorticity right at such an inlet. Grid-aligned inlets are clean.
   - The flow-rate deficit of the equilibrium inlet grows with the pressure rise behind it. In a nozzle that narrows 2:1 the delivered flow rate was about 11 % below the set value; in a straight channel it was 2 %.
   - The domain can't be larger than the 2.5 H × H frame, and the grid stays the frame's grid, so a small domain gets few cells. Draw the domain big.
   - A polygon's reference length is its circumscribed diameter, which is larger than its frontal height, so Cd for a sketched polygon is not comparable with a textbook Cd. A circle, ellipse or rectangle uses the usual length.
+- **Picked points and arcs.** Arcs are polylines of up to 64 points, and a domain can have up to 64 corners. Cells still follow them as staircases.
+- **Bigger cases.** Both methods run on one device. Two further steps are prepared for in the solver interface but not built: FVM on WebGPU (the pressure solve as a GPU multigrid), and WebAssembly threads (which need cross-origin isolation headers that GitHub Pages does not send, so a service worker would have to add them).
 - **No temperature yet.** The heat-exchanger scenes show the flow paths only. A passive temperature field is a possible next step.
 - **The pressure level.** It is set by fixed-pressure edges. With zero-gradient outlets only, the mean pressure can drift slowly.
 
@@ -247,11 +365,17 @@ GPU and CPU solvers agree to about 4·10⁻⁵ U in velocity and 6·10⁻⁶ in 
 index.html            page layout
 css/style.css         styles, dark theme, phone-first layout
 js/config.js          every constant, parameter, scene, object, field and colour map (incl. ParaView's Rainbow Uniform)
-js/sketch.js          stroke recognition (line, polyline, circle, ellipse, rectangle, polygon), sketched domains, their outlines and link format
-js/geometry.js        shapes, scene walls, edge conditions, sketched domains, sponge → mask and aux arrays
-js/lbm-webgpu.js      WebGPU solver: step, force, vector-sampling and render shaders (WGSL)
-js/lbm-cpu.js         JavaScript solver and renderer with the same equations
-js/app.js             controls, sketch modes, undo, objects panel and dragging, URL hash, main loop, Cd/Cl/St, overlay
+js/sketch.js          stroke recognition, joining open pieces, grid snapping, arcs from points, sketched domains, their outlines and link format
+js/geometry.js        shapes, scene walls, edge conditions, sketched domains, sponge → mask and aux arrays (shared by all solvers)
+js/lbm-webgpu.js      LB on WebGPU: step, force, vector-sampling and render shaders (WGSL)
+js/lbm-cpu.js         LB in JavaScript, and the CPU renderer
+js/lbm-fvm.js         FVM wrapper: loads the WebAssembly module, passes the case, reads the fields back
+js/fvm-wasm.js        the compiled finite volume module (base64), made by fvm/build.sh
+js/solvers.js         solver registry, common interface, device limits, speed test and Auto grid
+js/app.js             controls, sketch steps and tools, undo, objects panel and dragging, URL hash, main loop, Cd/Cl/St, overlay
+fvm/src/lib.rs        finite volume solver (Rust): MAC grid, projection, AB2, van Leer, boundary conditions, forces
+fvm/src/mg.rs         aggregation multigrid preconditioner for the pressure solve
+fvm/build.sh          builds the module and writes js/fvm-wasm.js
 .nojekyll             serve the files as they are on GitHub Pages
 ```
 
@@ -262,11 +386,13 @@ js/app.js             controls, sketch modes, undo, objects panel and dragging, 
 - WebGPU through Dawn on a software Vulkan driver (lavapipe), compared with the CPU solver for all scenes and edge mixes.
 - The page itself, loaded in jsdom on both backends: scene switching, adding, dragging and removing objects, every boundary condition, contour styles, vectors, grid and backend changes, and the link round trip, all with no script errors.
 - Sketching, in jsdom with simulated pointer strokes on both backends: a rectangle and an elliptical domain, a circle, a triangle, a line and a bent line, role and shape changes, edge conditions, select by tap, drag, delete, undo, and the link round trip of a sketched case.
+- The finite volume solver in Node: the Poiseuille channel, the cylinder against LB, every scene, zero-gradient outlets, grids up to 640×256, and the page in jsdom with the method switch and the Auto grid.
+- The sketch tools in jsdom with simulated pointer events: four rough strokes with gaps, overshoot and reversed directions joined into a rectangle domain, two half circles joined into a circle, four snapped lines from Points joined into the full frame, circle and elliptic arcs, a channel with an elliptic bump solved with both methods, and the link round trip of 64-point shapes.
 - Sketched domains in the CPU solver: a full-frame rectangle, a converging-diverging nozzle, a tilted quadrilateral with a polygon object and a bent wall inside, and a circular domain, all stable, with the flow rate constant along the channel.
 - The validation runs above.
 
 **Not done:**
 
-- No run on a real iPhone or any real GPU, so speed on a phone and Safari's WebGPU behaviour are untested.
+- No run on a real iPhone or any real GPU, so speed on a phone, Safari's WebGPU behaviour and the Auto grid sizes a phone picks are untested.
 - No real browser engine (Chrome or Safari) rendered the page, so the touch layout, drawing and dragging have not been tried by hand. How well real finger strokes are recognised is only tested with synthetic noise.
 - On lavapipe, a software GPU on the CPU, the GPU path ran at about 50 million cell updates per second. A real phone GPU is likely faster, but that is untested.

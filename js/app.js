@@ -30,12 +30,15 @@
     maskImg: null, // canvas with one pixel per cell for the set-up view, rebuilt with the geometry
     stroke: null, // stroke being drawn { id, pts } in units of H
     last: null, // last recognised stroke { fit, raw, obj } (obj: the object made from it, or 'dom')
+    tool: 'free', // Sketch tool: free (freehand strokes) or points (pick two points, then line or arc)
+    gridOn: false, snapOn: false, gridStep: L.SKETCH.gridStep, // grid shown, points snapped to its nodes
+    pick: { pts: [], phase: 'pick', kind: '', cur: null, down: false }, // Points tool: picked points, phase pick | choose | bulge
     undo: [], // snapshots of { p, objs, dom, sel }
     geoDirty: false,
     solver: null, geo: null, sp: null, backend: null, nx: 0, ny: 0,
     running: true, busy: false, unstable: null, notice: '',
     tStar: 0, steps: 0, hist: [],
-    perf: { t: performance.now(), steps: 0, sps: 0 },
+    perf: { t: performance.now(), steps: 0, sps: 0, time: 0, tps: 0 },
     lastStats: 0, drawnSamples: -1, ovlDirty: true,
   };
 
@@ -90,7 +93,8 @@
       L.OBJ_PARAMS.forEach(function (d) {
         var raw = a[1 + OBJ_FIELDS.indexOf(d.key)];
         if (raw == null || raw === '') return;
-        var v = coerce(d, raw);
+        // Sketched walls and domain-sized shapes can be longer than the size slider allows.
+        var v = coerce(d.key === 'size' && a[7] != null ? { type: 'range', min: d.min, max: 2 * (M.aspect + 1) } : d, raw);
         if (v !== undefined && v !== '') o[d.key] = v;
       });
       o.wall = a[7] === 'w';
@@ -245,6 +249,11 @@
 
   function refreshControls() {
     var dom = domainOn();
+    var autoOpt = $('row-ny') && $('row-ny').querySelector('option[value="auto"]');
+    if (autoOpt && S.backend) {
+      var f = L.savedFit(S.backend);
+      autoOpt.textContent = f ? 'Auto (fit this device: ' + f + ')' : 'Auto (fit this device)';
+    }
     L.PARAMS.forEach(function (d) {
       setControl(d, S.p[d.key]);
       var row = $('row-' + d.key);
@@ -260,12 +269,16 @@
     if (note) {
       note.textContent = dom
         ? 'These are the edges of the sketched domain. Pick an edge here, or in the BCs step tap it on the picture. Slanted and curved edges are followed by a staircase of cells; fixed velocity points along each edge\'s inward normal. Delete the domain to go back to the four box edges.'
-        : 'Velocity and pressure are fixed by equilibrium populations; zero gradient copies the inner cell. Periodic edges come in pairs: setting one edge periodic sets the opposite edge too.';
+        : (S.p.method === 'fvm'
+          ? 'Finite volume: fixed velocity sets the face velocity, fixed pressure sets the pressure in the boundary cells, zero gradient copies the inner face velocity. '
+          : 'Lattice Boltzmann: velocity and pressure are fixed by equilibrium populations; zero gradient copies the inner cell. ') +
+          'Periodic edges come in pairs: setting one edge periodic sets the opposite edge too.';
     }
     refreshDomainBcs();
     refreshObjectPanel();
     refreshSketchItem();
     updateSketchBar();
+    updateSketchTools();
   }
 
   function domainOn() { return S.p.scene === 'custom' && !!S.dom; }
@@ -360,7 +373,7 @@
         break;
       case 'geometry': if (S.solver) { rebuildGeometry(); applySim(); clearHistory(); } break;
       case 'live': if (S.solver) { applySim(); clearHistory(); } break;
-      case 'reset': createSolver(); break;
+      case 'reset': createSolver(d.key === 'ny' && v === 'auto'); break; // picking Auto again re-runs the speed test
       case 'display': if (d.key === 'vectors') updateSampling(); S.ovlDirty = true; break;
       default: break;
     }
@@ -554,8 +567,9 @@
   function undo() {
     var u = S.undo.pop();
     if (!u) return;
-    var st = JSON.parse(u.s), reset = st.p.ny !== S.p.ny || st.p.backend !== S.p.backend;
+    var st = JSON.parse(u.s), reset = st.p.ny !== S.p.ny || st.p.backend !== S.p.backend || st.p.method !== S.p.method;
     S.p = st.p; S.objs = st.objs; S.dom = st.dom; S.sel = st.sel; S.domPicked = st.domPicked;
+    resetPick();
     S.domEdge = -1; S.last = null; S.ovlDirty = true;
     if (reset) createSolver();
     else if (S.solver) { rebuildGeometry(); applySim(); clearHistory(); updateSampling(); }
@@ -568,7 +582,12 @@
   var STAGES = ['sketch', 'assign', 'bcs', 'solve'];
   var STAGE_MODE = { sketch: 'draw', assign: 'select', bcs: 'select', solve: 'view' };
   var STAGE_HINT = {
-    sketch: 'Draw one shape per stroke; each snaps to a line, circle, ellipse, rectangle or polygon. Draw the flow domain as one large closed shape, then obstacles inside it. The flow is off until you press Solve.',
+    sketch: 'Freehand: draw one shape per stroke; each snaps to a line, circle, ellipse, rectangle or polygon, and open strokes whose ends nearly meet join into one closed shape. Points: tap two points, then pick line, circle arc or elliptic arc. Draw the flow domain as a large closed shape, then obstacles inside it. The flow is off until you press Solve.',
+    points: 'Tap the first point. With Snap on, points move to the nearest grid node.',
+    points2: 'Tap the second point.',
+    choose: 'Make these two points a line, a circle arc or an elliptic arc.',
+    arc: 'Drag to a point the arc passes through, then lift your finger.',
+    earc: 'Drag sideways from the chord to set how far the half ellipse bulges, then lift your finger. The two points are the ends of one axis.',
     assign: 'Tap a shape, then choose below whether it is a solid obstacle, a wall or the flow domain. Drag a shape to move it.',
     bcs: 'Tap a domain edge, or pick it below, and set its condition. The case needs an inlet and an outlet.',
     bcsBox: 'This case uses the four box edges. Set them under Boundary conditions below, then press Solve.',
@@ -582,6 +601,7 @@
     c.classList.toggle('editing', S.editing);
     c.classList.toggle('drawing', m === 'draw');
     S.stroke = null; S.ovlDirty = true;
+    resetPick();
   }
 
   /* What stops a sketched case from solving: [{ msg, stage }] (the step that fixes it), empty when ready.
@@ -632,7 +652,7 @@
         else { S.domPicked = false; S.domEdge = -1; var g = $('grp-bc'); if (g) g.open = true; }
       }
     }
-    setHint(st === 'bcs' && !domainOn() ? STAGE_HINT.bcsBox : STAGE_HINT[st]);
+    setHint(st === 'bcs' && !domainOn() ? STAGE_HINT.bcsBox : st === 'sketch' && S.tool === 'points' ? STAGE_HINT.points : STAGE_HINT[st]);
     refreshControls();
     updatePlayButton();
     updateStats(true);
@@ -678,7 +698,7 @@
     updateSteps();
   }
 
-  var SHAPE_LABEL = { line: 'Straight line', polyline: 'Polyline', circle: 'Circle', ellipse: 'Ellipse', rect: 'Rectangle', polygon: 'Polygon' };
+  var SHAPE_LABEL = { line: 'Straight line', polyline: 'Polyline', circle: 'Circle', ellipse: 'Ellipse', rect: 'Rectangle', polygon: 'Polygon', arc: 'Circle arc', earc: 'Elliptic arc' };
   var ROLE_LABEL = { solid: 'Solid object (forces counted)', wall: 'Wall (no force read-out)', domain: 'Flow domain boundary' };
   var CLOSED_TYPES = ['circle', 'ellipse', 'rect', 'polygon', 'triangle'];
 
@@ -712,9 +732,9 @@
     if (host.hidden) return;
     var lastHere = !bcs && S.last && (dom ? S.last.obj === 'dom' : S.last.obj === o);
     var shapeRow = $('k-row-shape'), sel = $('k-in-shape');
-    shapeRow.hidden = !lastHere;
-    if (lastHere) {
-      var opts = S.last.fit.options.filter(function (k) { return !(dom && (k === 'line' || k === 'polyline')); });
+    var opts = lastHere ? (S.last.fit.options || []).filter(function (k) { return !(dom && (k === 'line' || k === 'polyline')); }) : [];
+    shapeRow.hidden = opts.length < 2;
+    if (!shapeRow.hidden) {
       var html = opts.map(function (k) { return '<option value="' + k + '">' + SHAPE_LABEL[k] + '</option>'; }).join('');
       if (sel.innerHTML !== html) sel.innerHTML = html;
       sel.value = S.last.fit.kind;
@@ -793,11 +813,170 @@
       if (hit) { if (hit.dom) selectDomain(hit.edge); else selectObject(hit.obj); }
       return;
     }
+    if (S.snapOn) L.snapFit(fit, S.gridStep);
     pushUndo();
     var role = defaultRole(fit, raw);
     if (!placeFit(fit, role, raw, false)) { S.undo.pop(); return; }
     var name = SHAPE_LABEL[fit.kind].toLowerCase();
-    setHint('Recognised ' + (/^[aeiou]/.test(name) ? 'an ' : 'a ') + name + ', used as ' + (role === 'domain' ? 'the flow domain' : role === 'wall' ? 'a wall' : 'a solid object') + '. Change either below if that is wrong.');
+    if (!fit.closed && tryJoin(S.objs[S.sel])) return;
+    setHint('Recognised ' + aName(name) + ', used as ' + roleName(role) + '. Change either below if that is wrong.');
+    objectsChanged();
+  }
+
+  function aName(name) { return (/^[aeiou]/.test(name) ? 'an ' : 'a ') + name; }
+  function roleName(role) { return role === 'domain' ? 'the flow domain' : role === 'wall' ? 'a wall' : 'a solid object'; }
+
+  /* Join the open stroke o with other open strokes whose ends nearly meet it, into one closed shape
+   * (L.joinPaths). Four rough sides that do not quite touch become a rectangle. The strokes as they
+   * were stay one Undo away. Returns true when it joined. */
+  function tryJoin(o) {
+    if (!o || S.p.scene !== 'custom') return false;
+    var cands = S.objs.filter(function (c) { return c.type === 'plate' || c.type === 'polyline'; });
+    var paths = cands.map(function (c) { return { pts: objectOutline(c).pts }; });
+    var j = L.joinPaths(paths, cands.indexOf(o));
+    if (!j) return false;
+    var raw = j.pts.concat([j.pts[0].slice()]), rec = L.recognizeStroke(raw);
+    var exact = j.idx.every(function (i) { return cands[i].exact || cands[i].type === 'plate'; });
+    var fit;
+    // A rectangle wins; so does a circle or ellipse that the joined outline matches closely (two arcs).
+    // Exact pieces (lines, arcs from points) keep their outline unless it is a 4-corner rectangle or
+    // a circle or ellipse that the outline matches closely (two arcs); rough strokes take the recognised shape.
+    var round = rec && (rec.kind === 'circle' || rec.kind === 'ellipse') && rec.relRes < SK.joinExactTol;
+    if (rec && (round || (rec.kind === 'rect' && (!exact || j.pts.length === 4)))) fit = rec;
+    else if ((j.straight || exact) && j.pts.length <= SK.maxDomainPoints) {
+      fit = { kind: 'polygon', pts: j.pts, closed: true, res: 0, relRes: 0, corners: j.pts.length, exact: true };
+      fit.options = rec ? rec.options : ['polygon'];
+      if (fit.options.indexOf('polygon') < 0) fit.options.push('polygon');
+    } else fit = rec;
+    if (!fit) return false;
+    pushUndo(); // Undo gives back the separate strokes
+    var used = j.idx.map(function (i) { return cands[i]; });
+    S.objs = S.objs.filter(function (c) { return used.indexOf(c) < 0; });
+    S.last = null;
+    var role = defaultRole(fit, raw);
+    if (!placeFit(fit, role, raw, false)) { S.undo.pop(); return false; }
+    setHint('Joined ' + used.length + ' strokes into ' + aName(SHAPE_LABEL[fit.kind].toLowerCase()) + ', used as ' + roleName(role) +
+      '. Change either below, or press Undo to keep them as separate walls.');
+    objectsChanged();
+    return true;
+  }
+
+  /* ---------- Points tool: two picked points, then a line, a circle arc or an elliptic arc ---------- */
+
+  var TOOL_KEY = 'pocketflow2d.sketchtools.v1';
+  function loadTools() {
+    try {
+      var t = JSON.parse(localStorage.getItem(TOOL_KEY) || 'null');
+      if (!t) return;
+      if (t.tool === 'free' || t.tool === 'points') S.tool = t.tool;
+      S.gridOn = !!t.gridOn; S.snapOn = !!t.snapOn;
+      if (SK.gridSteps.indexOf(t.gridStep) >= 0) S.gridStep = t.gridStep;
+    } catch (e) { /* storage off */ }
+  }
+  function saveTools() {
+    try { localStorage.setItem(TOOL_KEY, JSON.stringify({ tool: S.tool, gridOn: S.gridOn, snapOn: S.snapOn, gridStep: S.gridStep })); } catch (e) { /* storage off */ }
+  }
+  function setTools(t) {
+    if (t.tool === 'free' || t.tool === 'points') S.tool = t.tool;
+    if ('gridOn' in t) S.gridOn = !!t.gridOn;
+    if ('snapOn' in t) { S.snapOn = !!t.snapOn; if (S.snapOn) S.gridOn = true; }
+    if ('gridStep' in t && SK.gridSteps.indexOf(+t.gridStep) >= 0) S.gridStep = +t.gridStep;
+    if (!S.gridOn) S.snapOn = false;
+    resetPick();
+    saveTools();
+    updateSketchTools();
+    if (S.stage === 'sketch') setHint(S.tool === 'points' ? STAGE_HINT.points : STAGE_HINT.sketch);
+    S.ovlDirty = true;
+  }
+
+  function resetPick() {
+    S.pick = { pts: [], phase: 'pick', kind: '', cur: null, down: false };
+    var ch = $('pick-choice');
+    if (ch) ch.hidden = true;
+    S.ovlDirty = true;
+  }
+
+  function updateSketchTools() {
+    var bar = $('sketchtools');
+    if (!bar) return;
+    bar.hidden = S.stage !== 'sketch';
+    $('tool-free').setAttribute('aria-pressed', String(S.tool === 'free'));
+    $('tool-points').setAttribute('aria-pressed', String(S.tool === 'points'));
+    $('tool-grid').setAttribute('aria-pressed', String(S.gridOn));
+    $('tool-snap').setAttribute('aria-pressed', String(S.snapOn));
+    var st = $('tool-step');
+    st.value = String(S.gridStep);
+    st.disabled = !S.gridOn;
+    var ch = $('pick-choice');
+    ch.hidden = !(S.stage === 'sketch' && S.tool === 'points' && (S.pick.phase === 'choose' || S.pick.phase === 'bulge'));
+    Array.prototype.forEach.call(ch.querySelectorAll('button[data-kind]'), function (b) {
+      b.setAttribute('aria-pressed', String(S.pick.kind === b.getAttribute('data-kind')));
+    });
+  }
+
+  function buildSketchTools() {
+    var st = $('tool-step');
+    st.innerHTML = SK.gridSteps.map(function (v) { return '<option value="' + v + '">Grid ' + v + ' H</option>'; }).join('');
+    $('tool-free').addEventListener('click', function () { setTools({ tool: 'free' }); });
+    $('tool-points').addEventListener('click', function () { setTools({ tool: 'points' }); });
+    $('tool-grid').addEventListener('click', function () { setTools({ gridOn: !S.gridOn }); });
+    $('tool-snap').addEventListener('click', function () { setTools({ snapOn: !S.snapOn }); });
+    st.addEventListener('change', function () { setTools({ gridStep: st.value }); });
+    Array.prototype.forEach.call($('pick-choice').querySelectorAll('button[data-kind]'), function (b) {
+      b.addEventListener('click', function () { choosePick(b.getAttribute('data-kind')); });
+    });
+    $('pick-cancel').addEventListener('click', function () { resetPick(); updateSketchTools(); setHint(STAGE_HINT.points); });
+  }
+
+  // A picked point in units of H, on the grid when Snap is on.
+  function pickPos(X, Y) {
+    var p = [Math.min(M.aspect, Math.max(0, X)), Math.min(1, Math.max(0, Y))];
+    return S.snapOn ? L.snapToGrid(p, S.gridStep) : [+p[0].toFixed(4), +p[1].toFixed(4)];
+  }
+
+  // A point picked with the Points tool (on lifting the finger).
+  function pickPoint(q) {
+    var pk = S.pick;
+    if (pk.phase === 'pick') {
+      if (pk.pts.length === 1 && Math.hypot(q[0] - pk.pts[0][0], q[1] - pk.pts[0][1]) < SK.minLength) return; // same point twice
+      pk.pts.push(q);
+      if (pk.pts.length === 2) { pk.phase = 'choose'; setHint(STAGE_HINT.choose); }
+      else setHint(STAGE_HINT.points2);
+    } else if (pk.phase === 'bulge') {
+      placePicked(pk.kind, q);
+      return;
+    }
+    S.ovlDirty = true;
+    updateSketchTools();
+  }
+
+  function choosePick(kind) {
+    var pk = S.pick;
+    if (pk.pts.length !== 2) return;
+    if (kind === 'line') { placePicked('line'); return; }
+    pk.phase = 'bulge'; pk.kind = kind; pk.cur = null;
+    setHint(STAGE_HINT[kind]);
+    S.ovlDirty = true;
+    updateSketchTools();
+  }
+
+  // Points of the shape picked so far, for the preview and for placing it.
+  function pickedPath(kind, a, b, m) {
+    if (kind === 'line' || !m) return [a, b];
+    return (kind === 'arc' ? L.arcThrough(a, m, b) : L.halfEllipse(a, m, b)) || [a, b];
+  }
+
+  function placePicked(kind, m) {
+    var a = S.pick.pts[0], b = S.pick.pts[1], pts = pickedPath(kind, a, b, m), fit;
+    if (pts.length === 2) { kind = 'line'; fit = { kind: 'line', a: a, b: b }; }
+    else fit = { kind: 'polyline', pts: pts };
+    fit.res = 0; fit.relRes = 0; fit.closed = false; fit.options = [];
+    resetPick();
+    pushUndo();
+    if (!placeFit(fit, 'wall', pts, false)) { S.undo.pop(); updateSketchTools(); return; }
+    S.objs[S.sel].exact = true;
+    if (tryJoin(S.objs[S.sel])) { updateSketchTools(); return; }
+    setHint('Drew ' + aName(SHAPE_LABEL[kind].toLowerCase()) + ' as a wall. Tap two more points for the next one; shapes whose ends meet join into one closed shape.');
     objectsChanged();
   }
 
@@ -987,6 +1166,7 @@
       });
     }
     if (!S.editing) return;
+    if (S.gridOn) drawGrid(ctx, o);
     if (!domainOn() && S.geo) { // box edges of a preset, coloured by condition
       S.geo.segs.forEach(function (sg) {
         var A = M.aspect, a0 = sg.a / (sg.edge === 'B' || sg.edge === 'T' ? nx : ny), a1 = sg.b / (sg.edge === 'B' || sg.edge === 'T' ? nx : ny);
@@ -1015,6 +1195,49 @@
     if (S.stroke && S.stroke.pts.length > 1) {
       strokePath(ctx, o, S.stroke.pts, false, L.OVERLAY.stroke[1], 2.5);
     }
+    if (S.mode === 'draw' && S.tool === 'points') drawPick(ctx, o, pick);
+  }
+
+  // Grid lines every S.gridStep (units of H), a little brighter every whole H.
+  function drawGrid(ctx, o) {
+    var A = M.aspect, st = S.gridStep, n = Math.round(A / st), m = Math.round(1 / st), whole = Math.round(1 / st);
+    if (o.h / m < 4) return; // too fine to see
+    ctx.lineWidth = 1;
+    for (var pass = 0; pass < 2; pass++) {
+      ctx.strokeStyle = pass ? L.OVERLAY.gridMajor : L.OVERLAY.grid;
+      ctx.beginPath();
+      for (var i = 0; i <= n; i++) {
+        if ((i % whole === 0) !== !!pass) continue;
+        var X = Math.round(((i * st) / A) * o.w) + 0.5;
+        ctx.moveTo(X, 0); ctx.lineTo(X, o.h);
+      }
+      for (var j = 0; j <= m; j++) {
+        if ((j % whole === 0) !== !!pass) continue;
+        var Y = Math.round((1 - j * st) * o.h) + 0.5;
+        ctx.moveTo(0, Y); ctx.lineTo(o.w, Y);
+      }
+      ctx.stroke();
+    }
+  }
+
+  // Points tool: picked points, the point under the finger, and the shape so far.
+  function drawPick(ctx, o, col) {
+    var pk = S.pick, A = M.aspect;
+    var dot = function (q, r, fill) {
+      var X = (q[0] / A) * o.w, Y = (1 - q[1]) * o.h;
+      ctx.beginPath(); ctx.arc(X, Y, r, 0, 2 * Math.PI);
+      ctx.fillStyle = L.OVERLAY.markerHalo[0]; ctx.fill();
+      ctx.beginPath(); ctx.arc(X, Y, r - 1.5, 0, 2 * Math.PI);
+      ctx.fillStyle = fill; ctx.fill();
+    };
+    if (pk.pts.length === 2) {
+      var m = pk.phase === 'bulge' ? pk.cur : null;
+      strokePath(ctx, o, pickedPath(pk.kind || 'line', pk.pts[0], pk.pts[1], m), false, col, 2.5, pk.phase === 'choose' ? [6, 4] : null);
+    } else if (pk.pts.length === 1 && pk.cur) {
+      strokePath(ctx, o, [pk.pts[0], pk.cur], false, col, 1.5, [4, 4]);
+    }
+    pk.pts.forEach(function (q) { dot(q, 6, col); });
+    if (pk.cur && pk.phase !== 'choose') dot(pk.cur, 5, L.OVERLAY.stroke[1]);
   }
 
   var drag = null;
@@ -1033,6 +1256,10 @@
       e.preventDefault();
       try { c.setPointerCapture(e.pointerId); } catch (err) { /* older browsers */ }
       var pt = pointerPos(e);
+      if (S.mode === 'draw' && S.tool === 'points') {
+        if (S.pick.phase === 'choose') return; // waiting for Line, Circle arc or Elliptic arc
+        S.pick.down = e.pointerId; S.pick.cur = pickPos(pt.X, pt.Y); S.ovlDirty = true; return;
+      }
       if (S.mode === 'draw') { S.stroke = { id: e.pointerId, pts: [[pt.X, pt.Y]] }; S.ovlDirty = true; return; }
       var hit = pickAt(pt.X, pt.Y, 22 / pt.r.height, S.stage === 'bcs');
       if (S.stage === 'bcs') { if (hit) selectDomain(hit.edge); return; } // BCs: edges only, the pick stays
@@ -1043,6 +1270,14 @@
       drag = { id: e.pointerId, dx: o.x - pt.x, dy: o.y - pt.y, moved: false };
     });
     c.addEventListener('pointermove', function (e) {
+      if (S.mode === 'draw' && S.tool === 'points') {
+        // Follow the finger while it is down, and a mouse pointer at any time, to show where the point goes.
+        if (S.pick.phase !== 'choose' && (S.pick.down === e.pointerId || (e.pointerType === 'mouse' && S.pick.down === false))) {
+          var pp = pointerPos(e), cq = pickPos(pp.X, pp.Y);
+          if (!S.pick.cur || cq[0] !== S.pick.cur[0] || cq[1] !== S.pick.cur[1]) { S.pick.cur = cq; S.ovlDirty = true; }
+        }
+        return;
+      }
       if (S.stroke && e.pointerId === S.stroke.id) {
         var q = pointerPos(e), last = S.stroke.pts[S.stroke.pts.length - 1];
         if (Math.hypot(q.X - last[0], q.Y - last[1]) > 0.004) { S.stroke.pts.push([q.X, q.Y]); S.ovlDirty = true; }
@@ -1057,6 +1292,12 @@
       setControl(L.OBJ_PARAMS[0], o.x, 'o-'); setControl(L.OBJ_PARAMS[1], o.y, 'o-');
     });
     var end = function (e) {
+      if (S.pick.down === e.pointerId) {
+        var q = S.pick.cur;
+        S.pick.down = false;
+        if (e.type === 'pointerup' && q) pickPoint(q);
+        return;
+      }
       if (S.stroke && e.pointerId === S.stroke.id) {
         var pts = S.stroke.pts;
         S.stroke = null; S.ovlDirty = true;
@@ -1086,31 +1327,63 @@
     return c;
   }
 
-  async function createSolver() {
+  /* Backends to try, in order: the method's own (the chosen LB backend first),
+   * then lattice Boltzmann as the fallback for FVM. */
+  function backendOrder() {
+    var own = L.SOLVERS[S.p.method === 'fvm' ? 'fvm' : 'lb'].backends.slice();
+    if (S.p.method !== 'fvm') {
+      if (S.p.backend === 'cpu') own = ['cpu'];
+      return own;
+    }
+    return own.concat(['webgpu', 'cpu']);
+  }
+
+  async function createSolver(refit) {
     if (S.busy) return;
     S.busy = true;
     if (S.solver) { try { S.solver.destroy(); } catch (err) { console.warn(err); } S.solver = null; }
-    var want = S.p.backend, notice = '';
-    var backend = want === 'cpu' ? 'cpu' : 'webgpu';
-    var nyFor = function (b) { return S.p.ny === 'auto' ? L.BACKEND_DEFAULTS[b].ny : +S.p.ny; };
-    var solver = null, nx, ny;
-    if (backend === 'webgpu') {
-      ny = nyFor('webgpu'); nx = Math.round(M.aspect * ny);
+    var notes = [], solver = null, backend = null, nx = 0, ny = 0, maxCells = 0;
+    var order = backendOrder();
+    for (var i = 0; i < order.length && !solver; i++) {
+      var b = order[i], B = L.BACKENDS[b];
       try {
-        solver = await L.WebGPUSolver.create(freshCanvas(), nx, ny);
+        maxCells = await B.probe();
+        ny = S.p.ny === 'auto' ? (L.savedFit(b) || L.BACKEND_DEFAULTS[b].ny) : +S.p.ny;
+        var fitMax = L.nyForCells(maxCells);
+        if (ny > fitMax) {
+          if (S.p.ny !== 'auto') notes.push('A grid of ' + ny + ' cells across needs more memory than ' + B.label + ' has here, so it runs at ' + fitMax + '.');
+          ny = fitMax;
+        }
+        nx = Math.round(M.aspect * ny);
+        solver = await B.create(freshCanvas(), nx, ny);
+        backend = b;
       } catch (e) {
-        notice = 'WebGPU is not available here (' + e.message + '), so the JavaScript solver is running on a smaller grid.';
-        backend = 'cpu';
+        var why = e && e.message ? e.message : String(e);
+        notes.push(B.method === 'fvm'
+          ? 'The finite volume solver could not start here (' + why + '), so lattice Boltzmann is running instead.'
+          : b === 'webgpu' ? 'WebGPU is not available here (' + why + '), so the JavaScript solver is running on a smaller grid.'
+          : 'The ' + B.label + ' solver could not start (' + why + ').');
       }
     }
-    if (!solver) {
-      ny = nyFor('cpu'); nx = Math.round(M.aspect * ny);
-      solver = new L.CpuSolver(freshCanvas(), nx, ny);
-    }
-    S.solver = solver; S.backend = backend; S.nx = nx; S.ny = ny; S.notice = notice;
+    if (!solver) { S.busy = false; showOverlay('No solver could start in this browser.'); return; }
+    S.solver = solver; S.backend = backend; S.method = solver.method; S.nx = nx; S.ny = ny; S.notice = notes.join(' ');
     rebuildGeometry();
     updateSampling();
     resetFlow();
+    // Auto grid: a speed test on the first run with this backend picks the grid for this device.
+    if (S.p.ny === 'auto' && (refit || !L.savedFit(backend))) {
+      showOverlay('Sizing the grid for this device…');
+      var rate = 0;
+      try { rate = await L.speedTest(solver, S.sp); } catch (e) { console.warn(e); }
+      showOverlay('');
+      if (rate > 0) {
+        var fit = L.fitNy(rate, S.sp.uIn, maxCells);
+        L.saveFit(backend, fit);
+        S.fit = { backend: backend, ny: fit, rate: rate };
+        if (fit !== ny) { S.busy = false; return createSolver(); }
+      }
+      resetFlow();
+    }
     S.busy = false;
     refreshControls();
     updateLegend();
@@ -1136,9 +1409,9 @@
   }
 
   function resetFlow() {
-    S.tStar = 0; S.steps = 0; S.unstable = null;
+    S.tStar = 0; S.steps = 0; S.time = 0; S.unstable = null;
     applySim();
-    S.solver.reset(L.initialPopulations(S.geo, S.sp));
+    S.solver.reset(S.solver.method === 'fvm' ? null : L.initialPopulations(S.geo, S.sp));
     clearHistory();
     showOverlay('');
     updatePlayButton();
@@ -1190,8 +1463,10 @@
     var n = 0;
     try { n = s.frame(want, viewParams()); } catch (e) { fail(e); return; }
     if (n) {
-      S.steps += n; S.perf.steps += n;
-      S.tStar += (n * S.sp.uIn) / S.geo.Lcells;
+      // LB: one step is one lattice time unit; FVM steps have their own dt (lastElapsed lattice time units in all).
+      var adv = s.method === 'fvm' ? s.lastElapsed : n;
+      S.steps += n; S.perf.steps += n; S.perf.time += adv; S.time += adv;
+      S.tStar += (adv * S.sp.uIn) / S.geo.Lcells;
     }
     var fr = s.pollForces();
     if (fr) onForces(fr);
@@ -1272,15 +1547,20 @@
     var now = performance.now();
     if (!S.solver || !S.sp) return;
     var dt = (now - S.perf.t) / 1000;
-    if (dt > 0.25) { S.perf.sps = S.perf.steps / dt; S.perf.steps = 0; S.perf.t = now; }
+    if (dt > 0.25) { S.perf.sps = S.perf.steps / dt; S.perf.tps = (S.perf.time || 0) / dt; S.perf.steps = 0; S.perf.time = 0; S.perf.t = now; }
     S.lastStats = now;
     var sp = S.sp, geo = S.geo, N = S.nx * S.ny;
 
-    setText('st-backend', (S.backend === 'webgpu' ? 'WebGPU' : 'JavaScript') + ' · ' + S.nx + '×' + S.ny);
-    setText('st-speed', Math.round(S.perf.sps) + ' steps/s · ' + (S.perf.sps * N / 1e6).toFixed(1) + ' MLUPS');
+    var fvm = S.method === 'fvm';
+    setText('st-backend', (fvm ? 'FVM · WebAssembly' : 'LB · ' + (S.backend === 'webgpu' ? 'WebGPU' : 'JavaScript')) + ' · ' + S.nx + '×' + S.ny);
+    setText('st-speed', fvm
+      ? Math.round(S.perf.sps) + ' steps/s · ' + Math.round(S.perf.tps || 0) + ' lattice time units/s'
+      : Math.round(S.perf.sps) + ' steps/s · ' + (S.perf.sps * N / 1e6).toFixed(1) + ' MLUPS');
     setText('st-time', S.tStar.toFixed(1));
-    setText('st-tau', sp.tau0.toFixed(4));
-    setText('st-mach', sp.machPeak.toFixed(3));
+    setText('st-tau-name', fvm ? 'Time step Δt · pressure iterations' : 'τ₀');
+    setText('st-tau', fvm ? (S.solver && S.steps ? (S.solver.lastElapsed / Math.max(1, S.solver.lastSteps || 1)).toFixed(2) : '–') + ' · ' + (S.solver && S.solver.lastIters ? S.solver.lastIters.toFixed(0) : '–') : sp.tau0.toFixed(4));
+    setText('st-mach-name', fvm ? 'Cell Péclet U·h/ν' : 'Peak inflow Ma');
+    setText('st-mach', fvm ? (sp.uIn / sp.nu).toFixed(2) : sp.machPeak.toFixed(3));
     setText('st-L', geo.Lcells + ' cells');
     var lab = $('st-L-name');
     if (lab) setText('st-L-name', 'L = ' + geo.lrefName);
@@ -1300,7 +1580,7 @@
     setText('ph-U', siFmt(Up, 'm/s'));
     setText('ph-dx', siFmt(dx, 'm'));
     setText('ph-dt', siFmt(dtp, 's'));
-    setText('ph-t', siFmt(S.steps * dtp, 's'));
+    setText('ph-t', siFmt((S.time || 0) * dtp, 's'));
 
     updateWarnings();
     if (force || now - (S.lastChart || 0) > 300) { drawChart(); S.lastChart = now; }
@@ -1311,12 +1591,16 @@
     if (S.notice) w.push(S.notice);
     if (!geo.flow.driven) w.push('Nothing drives the flow: set an edge to fixed velocity, or two edges to fixed pressure with different Cp.');
     else if (geo.flow.inflow && !geo.flow.outflow) w.push('Fluid flows in but has no way out. Set an outlet edge to fixed pressure or zero gradient.');
-    if (sp.tau0 < M.tauWarn) {
+    var fvm = S.method === 'fvm';
+    if (fvm) {
+      var pe = sp.uIn / sp.nu;
+      if (pe > M.pecletWarn && !(S.p.cs > 0)) w.push('Cell Péclet number U·h/ν = ' + pe.toFixed(1) + ' with Cs off: the limiter keeps the advection bounded but adds numerical diffusion. Raise the grid or Cs.');
+    } else if (sp.tau0 < M.tauWarn) {
       w.push(S.p.cs > 0
         ? 'τ = ' + sp.tau0.toFixed(4) + ' is close to ½. The Smagorinsky term carries the stability, so the effective Reynolds number is lower than the set value.'
         : 'τ = ' + sp.tau0.toFixed(4) + ' is close to ½ and Cs is off, so the run may diverge. Raise Cs, the grid or U, or lower Re.');
     }
-    if (sp.machPeak > M.machWarn) w.push('Peak inflow Mach number ' + sp.machPeak.toFixed(2) + ': the compressibility error grows with Ma². Lower U or the edge velocity.');
+    if (!fvm && sp.machPeak > M.machWarn) w.push('Peak inflow Mach number ' + sp.machPeak.toFixed(2) + ': the compressibility error grows with Ma². Lower U or the edge velocity.');
     if (geo.Lcells < M.minBodyCellsWarn) w.push('L is only ' + geo.Lcells + ' cells, so the boundary layers are under-resolved. Raise the grid or the object size.');
     var host = $('warnings'), html = w.map(function (s) { return '<li>' + s.replace(/</g, '&lt;') + '</li>'; }).join('');
     if (host.innerHTML !== html) host.innerHTML = html;
@@ -1398,7 +1682,9 @@
     var q = new URLSearchParams(location.search);
     var b = coerce(param('backend'), q.get('backend'));
     if (b) S.p.backend = b;
+    loadTools();
     buildSketchItem();
+    buildSketchTools();
     buildControls();
     bindOverlay();
     STAGES.forEach(function (k) { $('step-' + k).addEventListener('click', function () { setStage(k); }); });
@@ -1414,8 +1700,8 @@
     $('btn-reset').addEventListener('click', function () { resetFlow(); S.running = true; updatePlayButton(); });
     $('btn-defaults').addEventListener('click', function () {
       pushUndo();
-      var keep = S.p.backend, d = sceneDefaults(S.p.scene);
-      S.p = d.p; S.p.backend = keep; S.objs = d.objs; S.dom = null; S.domPicked = false; S.last = null; S.sel = S.objs.length ? 0 : -1;
+      var keep = S.p.backend, keepM = S.p.method, d = sceneDefaults(S.p.scene);
+      S.p = d.p; S.p.backend = keep; S.p.method = keepM; S.objs = d.objs; S.dom = null; S.domPicked = false; S.last = null; S.sel = S.objs.length ? 0 : -1;
       writeHash(); updateSampling();
       createSolver().then(function () { setStage(S.p.scene === 'custom' ? 'sketch' : S.stage); });
     });
@@ -1447,6 +1733,10 @@
     deleteSelected: deleteSelected,
     // A stroke in units of H (X 0..aspect, Y 0..1, Y up), as if drawn in the Sketch step.
     stroke: function (pts) { finishStroke(pts); },
+    // The Points tool: set tools, pick a point (units of H), choose line, arc or earc.
+    setTools: setTools,
+    pick: function (X, Y) { pickPoint(pickPos(X, Y)); },
+    choose: choosePick,
     convertLast: convertLast,
     setRole: setRole,
     setDomainBc: setDomainBc,

@@ -16,7 +16,7 @@
   var W0 = D.w[0], W1 = D.w[1], W2 = D.w[5];
 
   function CpuSolver(canvas, nx, ny) {
-    this.backend = 'cpu';
+    this.backend = 'cpu'; this.method = 'lb';
     this.nx = nx; this.ny = ny; this.N = nx * ny;
     this.fa = new Float32Array(9 * this.N);
     this.fb = new Float32Array(9 * this.N);
@@ -61,6 +61,7 @@
     this.fx = this.fy = 0; this.nForce = 0;
   };
   CpuSolver.prototype.destroy = function () {};
+  CpuSolver.prototype.sync = function () { return Promise.resolve(); };
 
   /* Momentum exchange on the objects: for every fluid link that pulls from an
    * object cell, the population f_opp(j)(x) bounces back and the object gets -2 c_j f. */

@@ -191,3 +191,10 @@ button:disabled { opacity: 0.45; }
 .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: baseline; }
 .sketch-item { border: 1px solid var(--line); border-radius: 10px; padding: 2px 10px 6px; margin-bottom: 8px; background: var(--panel); }
 .sketch-item[hidden], #k-edge[hidden], .edge-chips[hidden] { display: none; }
+
+/* Sketch tools (Freehand or Points, grid, snap) and the line or arc choice after two points. */
+.sketchtools, .pick-choice { align-items: center; margin: 2px 0 6px; gap: 6px; }
+.sketchtools[hidden], .pick-choice[hidden] { display: none; }
+.sketchtools button, .pick-choice button { min-height: 36px; padding: 6px 10px; }
+.sketchtools button[aria-pressed="true"], .pick-choice button[aria-pressed="true"] { border-color: var(--pick); color: var(--pick); font-weight: 600; }
+.sketchtools select { flex: 0 0 auto; min-height: 36px; }
