@@ -365,7 +365,7 @@ GPU and CPU solvers agree to about 4·10⁻⁵ U in velocity and 6·10⁻⁶ in 
 index.html            page layout
 css/style.css         styles, dark theme, phone-first layout
 manifest.webmanifest  app name and icons for Add to Home Screen
-icon.svg, favicon-32.png, icon-180/192/512.png   the app icon (streamlines around a cylinder)
+pocket-flow-icon.svg, pocket-flow-32.png, icon-180/192/512.png   the app icon (streamlines around a cylinder)
 js/config.js          every constant, parameter, scene, object, field and colour map (incl. ParaView's Rainbow Uniform)
 js/sketch.js          stroke recognition, joining open pieces, grid snapping, arcs from points, sketched domains, their outlines and link format
 js/geometry.js        shapes, scene walls, edge conditions, sketched domains, sponge → mask and aux arrays (shared by all solvers)
