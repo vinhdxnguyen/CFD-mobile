@@ -93,6 +93,10 @@
             return false;
           });
         };
+      case 'car':
+      case 'airplane': // library outline (L.SHAPE_LIB), scaled by the length
+        var lv = L.SHAPE_LIB[L.OBJECTS[o.type].lib].map(function (q) { return [q[0] * Lc, q[1] * Lc]; });
+        return function (dx, dy) { return loc(dx, dy, function (u, v) { return L.pointInPolygon(u, v, lv); }); };
       case 'naca':
         var af = L.parseNaca(o.naca) || L.parseNaca('0012');
         return function (dx, dy) { return loc(dx, dy, function (u, v) { return L.nacaInside(u / Lc + 0.25, v / Lc, af); }); };

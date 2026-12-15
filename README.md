@@ -150,6 +150,9 @@ On a straight edge that runs along the grid this is exactly what the box edges d
 | Scene | Edges | Built-in geometry | Reference length L |
 |---|---|---|---|
 | External flow (wind tunnel) | velocity in, pressure out, free-slip top and bottom | one cylinder | object 1 |
+| Airfoil (NACA 2412 at 6°) | as external flow | NACA 2412, chord 0.45 H, at 6°; Re 1000 | chord |
+| Car on a road | as external flow; the free-slip ground stands in for the road, which moves at U in the car's frame | a saloon, length 0.5 H, 0.04 H above the ground; Re 1000 | car length |
+| Airplane (side view) | as external flow | fuselage, fin and wing root in side view, length 0.7 H; Re 1000 | airplane length |
 | Pipe or channel | parabolic velocity in, pressure out, no-slip walls | none | H |
 | Backward-facing step | as the pipe; step of height H/2 over the first H/2 (expansion 2) | step | step height |
 | U-bend | lower-left leg in, upper-left leg out, no-slip elsewhere | two legs of width 0.32 H joined by a half annulus | leg width |
@@ -169,6 +172,8 @@ Each scene can hold up to 24 objects (drawn or added from the list) from this li
 | Ellipse | major axis | angle, thickness/length |
 | Square or rectangle | streamwise side | angle, thickness/length |
 | NACA 4-digit airfoil | chord | angle of attack (about the quarter chord), the 4 digits |
+| Car (side view) | length | angle; a saloon outline with wheels, height 0.29 × length |
+| Airplane (side view) | length | angle; fuselage, swept fin and the wing root below the fuselage, height 0.28 × length |
 | Flat plate | length | angle; thickness 8 % of length, at least 3 cells |
 | Triangle (wedge, apex upstream) | base | angle, depth/base |
 | Polygon (sketched only) | circumscribed diameter | angle; the corners are the sketched ones |
@@ -176,6 +181,7 @@ Each scene can hold up to 24 objects (drawn or added from the list) from this li
 
 Any object can be a **wall** instead of a solid object (Use as, under the picture). A wall is drawn white and blocks the flow the same way, but its force is left out of Cd and Cl and it is never the reference length.
 
+- The car and the airplane are 2D sections of their side views, so the flow goes over and under them but never round the sides. They show where the flow separates and where the wake is, not real 3D drag or lift. The airplane's side view is the fuselage and fin, not a wing, so it makes little or even negative lift; for wing lift use the airfoil. The car's ground is free-slip, as for a moving road, so there is no ground boundary layer, and the gap under the car is only a few cells on coarse grids.
 - A sphere has no 2D equivalent. The cylinder is its 2D section, so a "sphere" shows the flow past a cylinder, which sheds differently and has a different Cd from a real sphere.
 - Positions are fractions of the domain (x of its length, y of its height). Sizes are fractions of the height H.
 - To tap and drag objects on the picture, use step 2, Assign.
@@ -336,6 +342,9 @@ GPU and CPU solvers agree to about 4·10⁻⁵ U in velocity and 6·10⁻⁶ in 
 | Cylinder, Re 100, D = 0.2 H, H = 96 cells, t·U/D = 30 | Cd 1.63, St 0.196 | Cd 1.66 | the same blockage in both |
 | Cylinder with a zero-gradient outlet | Cd 1.58, flow rate 1.000 | | |
 | Backward-facing step, U-bend, tube bank, baffled channel | stable in all, flow rate conserved along the channel | | |
+| Airfoil scene, NACA 2412 at 6°, Re 1000, H = 96 cells, t·U/c = 40 | Cd 0.157, Cl 0.22 | Cd 0.157, Cl 0.27 | the two agree on drag; lift differs by about 20 % at this resolution (43 cells along the chord) |
+| Car scene, Re 1000, t·U/L = 40 | Cd 0.42, Cl 0.51 | Cd 0.42, Cl 0.59 | a 2D section, so no 3D reference |
+| Airplane scene, Re 1000, t·U/L = 40 | Cd 0.37, Cl −1.34 | Cd 0.38, Cl −1.36 | a 2D side view: the downward force comes from the upswept tail and the fin, not from wings |
 
 **One difference worth knowing.** In the baffled channel the LB equilibrium inlet delivered only about 44 % of the set flow rate (the pressure rise across three baffles is large, Cp up to about 15), while the FVM inlet delivers exactly the set flow. So the two methods disagree strongly on that case, and FVM is the one to trust for flow rates and pressure drops of strongly throttled internal flows. In the tube bank, LB's flow rate was 0.76 to 0.80 of the set value and its Cd (44.8) is lower than FVM's (62).
 
@@ -389,6 +398,7 @@ fvm/build.sh          builds the module and writes js/fvm-wasm.js
 - The page itself, loaded in jsdom on both backends: scene switching, adding, dragging and removing objects, every boundary condition, contour styles, vectors, grid and backend changes, and the link round trip, all with no script errors.
 - Sketching, in jsdom with simulated pointer strokes on both backends: a rectangle and an elliptical domain, a circle, a triangle, a line and a bent line, role and shape changes, edge conditions, select by tap, drag, delete, undo, and the link round trip of a sketched case.
 - The finite volume solver in Node: the Poiseuille channel, the cylinder against LB, every scene, zero-gradient outlets, grids up to 640×256, and the page in jsdom with the method switch and the Auto grid.
+- The airfoil, car and airplane scenes on all three backends (LB on WebGPU and JavaScript, FVM in WebAssembly): stable, with LB and FVM drag within 3 % of each other at 240×96.
 - The sketch tools in jsdom with simulated pointer events: four rough strokes with gaps, overshoot and reversed directions joined into a rectangle domain, two half circles joined into a circle, four snapped lines from Points joined into the full frame, circle and elliptic arcs, a channel with an elliptic bump solved with both methods, and the link round trip of 64-point shapes.
 - Sketched domains in the CPU solver: a full-frame rectangle, a converging-diverging nozzle, a tilted quadrilateral with a polygon object and a bent wall inside, and a circular domain, all stable, with the flow rate constant along the channel.
 - The validation runs above.

@@ -110,10 +110,57 @@ LBM.OBJECTS = {
   naca: { label: 'NACA 4-digit airfoil', short: 'Airfoil', lengthName: 'chord', size: 0.4, angle: 5, ar: 1, naca: '0012', has: ['angle', 'naca'] },
   plate: { label: 'Flat plate', short: 'Plate', lengthName: 'length', size: 0.25, angle: 90, ar: 1, has: ['angle'] },
   triangle: { label: 'Triangle (wedge, apex upstream)', short: 'Triangle', lengthName: 'base', size: 0.2, angle: 0, ar: 1, has: ['angle', 'ar'] },
+  car: { label: 'Car (side view, 2D section)', short: 'Car', lengthName: 'length', size: 0.6, angle: 0, ar: 1, has: ['angle'], lib: 'car' },
+  airplane: { label: 'Airplane (side view, 2D section)', short: 'Airplane', lengthName: 'length', size: 0.7, angle: 0, ar: 1, has: ['angle'], lib: 'airplane' },
   // Sketched shapes: pts are vertices relative to the pivot, scaled by size (the circumscribed diameter).
   polygon: { label: 'Polygon (sketched)', short: 'Polygon', lengthName: 'circumscribed diameter', size: 0.2, angle: 0, ar: 1, has: ['angle'], sketchOnly: true },
   polyline: { label: 'Polyline wall (sketched)', short: 'Polyline', lengthName: 'circumscribed diameter', size: 0.2, angle: 0, ar: 1, has: ['angle'], sketchOnly: true },
 };
+
+/*
+ * Outlines of the library shapes (LBM.OBJECTS[type].lib), one simple polygon
+ * each, in units of the object's length: x runs from -0.5 (nose, facing the
+ * flow from the left) to 0.5, y is up, and the bounding box is centred on 0.
+ * Both are 2D sections: a flow model of the side view, not of the 3D body.
+ */
+LBM.SHAPE_LIB = (function () {
+  // Arc points from angle a0 to a1 (radians, counterclockwise if a1 > a0) about (cx, cy).
+  function arc(cx, cy, r, a0, a1, n) {
+    var out = [];
+    for (var k = 0; k <= n; k++) { var t = a0 + ((a1 - a0) * k) / n; out.push([cx + r * Math.cos(t), cy + r * Math.sin(t)]); }
+    return out;
+  }
+  // Centre the bounding box on the origin and round to 4 decimals.
+  function centre(pts) {
+    var x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    pts.forEach(function (q) { x0 = Math.min(x0, q[0]); x1 = Math.max(x1, q[0]); y0 = Math.min(y0, q[1]); y1 = Math.max(y1, q[1]); });
+    var cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, r4 = function (v) { return Math.round(v * 1e4) / 1e4; };
+    return pts.map(function (q) { return [r4(q[0] - cx), r4(q[1] - cy)]; });
+  }
+  // Car: a saloon with the body floor at 0.06 and wheels of radius 0.075 whose lower parts stick out below it.
+  function car() {
+    var r = 0.075, yw = r, yf = 0.06, s = Math.asin((yf - yw) / r); // s: angle where a wheel meets the floor
+    var top = [[-0.5, 0.13], [-0.47, 0.16], [-0.2, 0.18], [-0.08, 0.29], [0.16, 0.29], [0.34, 0.2], [0.48, 0.19], [0.5, 0.15], [0.5, yf]];
+    // along the floor from the back: rear wheel (x = 0.3), then front wheel (x = -0.3), each from its back through its bottom
+    var wheel = function (xc) { return arc(xc, yw, r, s, -Math.PI - s, 16); };
+    return centre(top.concat(wheel(0.3), wheel(-0.3), [[-0.5, yf]]));
+  }
+  // Airplane: fuselage of diameter 0.11 with an upswept tail cone and a fin, and the wing root below it
+  // (the lower surface of a NACA 2412, chord 0.26, faired into the fuselage).
+  function airplane() {
+    var pts = [[-0.5, 0], [-0.49, 0.022], [-0.465, 0.037], [-0.43, 0.047], [-0.39, 0.06], [-0.34, 0.065], [-0.3, 0.055], [0.22, 0.055], [0.33, 0.06],
+      [0.42, 0.2], [0.5, 0.2], [0.49, 0.05], [0.45, 0.035], [0.3, -0.005], [0.15, -0.04], [0.12, -0.055]];
+    var c = 0.26, x0 = -0.14, ycl = -0.065, lo = [];
+    for (var k = 20; k >= 0; k--) { // trailing edge to leading edge
+      var xc = 0.5 * (1 - Math.cos((Math.PI * k) / 20));
+      var yt = 5 * 0.12 * (0.2969 * Math.sqrt(xc) - 0.126 * xc - 0.3516 * xc * xc + 0.2843 * xc * xc * xc - 0.1036 * xc * xc * xc * xc);
+      var yc = xc < 0.4 ? (0.02 / 0.16) * (0.8 * xc - xc * xc) : (0.02 / 0.36) * (0.2 + 0.8 * xc - xc * xc);
+      lo.push([x0 + c * xc, ycl + c * (yc - yt)]);
+    }
+    return centre(pts.concat(lo, [[-0.34, -0.055], [-0.43, -0.047], [-0.465, -0.037], [-0.49, -0.022]]));
+  }
+  return { car: car(), airplane: airplane() };
+})();
 
 /* Per-object controls. */
 LBM.OBJ_PARAMS = [
@@ -157,6 +204,22 @@ LBM.SCENES = {
     label: 'External flow (wind tunnel)', Re: 100, profile: 'uniform', lref: 1, lrefName: 'domain height H',
     edges: { L: ['velocity', 1], R: ['pressure', 0], B: ['slip'], T: ['slip'] },
     objects: [{ type: 'circle', x: 0.2, y: 0.5 }],
+  },
+  airfoil: {
+    label: 'Airfoil (NACA 2412 at 6°)', Re: 1000, profile: 'uniform', lref: 1, lrefName: 'domain height H',
+    edges: { L: ['velocity', 1], R: ['pressure', 0], B: ['slip'], T: ['slip'] },
+    objects: [{ type: 'naca', x: 0.25, y: 0.5, size: 0.45, angle: 6, naca: '2412' }],
+  },
+  car: {
+    // In the car's frame the road moves at U, so the ground is free-slip (no boundary layer) rather than no-slip.
+    label: 'Car on a road (ground clearance 0.04 H)', Re: 1000, profile: 'uniform', lref: 1, lrefName: 'domain height H',
+    edges: { L: ['velocity', 1], R: ['pressure', 0], B: ['slip'], T: ['slip'] },
+    objects: [{ type: 'car', x: 0.25, y: 0.1125, size: 0.5 }],
+  },
+  airplane: {
+    label: 'Airplane (side view)', Re: 1000, profile: 'uniform', lref: 1, lrefName: 'domain height H',
+    edges: { L: ['velocity', 1], R: ['pressure', 0], B: ['slip'], T: ['slip'] },
+    objects: [{ type: 'airplane', x: 0.25, y: 0.5, size: 0.7, angle: 0 }],
   },
   pipe: {
     label: 'Pipe or channel', Re: 100, profile: 'parabolic', lref: 1, lrefName: 'channel height H',

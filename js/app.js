@@ -1028,6 +1028,8 @@
       case 'rect': return tw(box(Lh / 2, (Lh * o.ar) / 2), true);
       case 'plate': return tw([[-Lh / 2, 0], [Lh / 2, 0]], false);
       case 'triangle': var d = o.ar * Lh; return tw([[-d / 2, 0], [d / 2, -Lh / 2], [d / 2, Lh / 2]], true);
+      case 'car':
+      case 'airplane': return tw(L.SHAPE_LIB[L.OBJECTS[o.type].lib].map(function (q) { return [q[0] * Lh, q[1] * Lh]; }), true);
       case 'polygon': return { closed: true, pts: L.objectPoints(o) };
       case 'polyline': return { closed: false, pts: L.objectPoints(o) };
       case 'naca':
