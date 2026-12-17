@@ -17,7 +17,7 @@
  *       steps, stopping early once `budgetMs` has passed. `buf` hands a cell
  *       buffer back for reuse.
  * Messages out:
- *   { t: 'ready', ok, error }
+ *   { t: 'ready', ok, error, grid }   grid: the kernel loaded but could not set up this grid
  *   { t: 'frame', id, run, steps, time, iters, resid, ok, mac, buf, fx, fy, fw, bytes, levels, fluid }
  *       mac = rho | ux | uy per cell (null when nothing changed, then `buf`
  *       comes back unused); fx, fy are force sums with weight fw since the
@@ -35,13 +35,16 @@
     function view(Ctor, ptr, len) { return new Ctor(ex.memory.buffer, ptr, len); }
 
     function init(m) {
+      var loaded = false;
       WebAssembly.instantiate(m.bytes, {}).then(function (r) {
+        loaded = true;
         ex = r.instance.exports; kind = m.kind; N = m.nx * m.ny;
-        if (!ex.init(kind, m.nx, m.ny)) throw new Error('the solver could not set up a ' + m.nx + ' × ' + m.ny + ' grid');
+        if (!ex.init(kind, m.nx, m.ny)) throw new Error('no memory');
         send({ t: 'ready', ok: true });
       }).catch(function (e) {
         ex = null;
-        send({ t: 'ready', ok: false, error: e && e.message ? e.message : String(e) });
+        // grid: the module itself loaded, so the failure is this grid's (its memory), not the place the kernel runs in
+        send({ t: 'ready', ok: false, grid: loaded, error: loaded ? 'not enough memory for a ' + m.nx + ' × ' + m.ny + ' grid' : e && e.message ? e.message : String(e) });
       });
     }
 

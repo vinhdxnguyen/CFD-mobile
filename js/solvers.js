@@ -71,7 +71,7 @@
 
   L.BACKENDS = {
     webgpu: {
-      label: 'WebGPU', method: 'lb',
+      label: 'WebGPU', method: 'lb', gpu: true,
       probe: function () { return L.WebGPUSolver.probe().then(function (lim) { return lim.maxCells; }); },
       create: function (canvas, nx, ny) { return L.WebGPUSolver.create(canvas, nx, ny); },
     },
@@ -88,7 +88,7 @@
    * ('auto', 'webgpu', 'cpu' or 'js'): the method's own, then its fallback method's. */
   L.backendOrder = function (method, choice) {
     var S = L.SOLVERS[method] || L.SOLVERS.lb, own = S.backends.slice();
-    if (choice === 'cpu') own = own.filter(function (b) { return b !== 'webgpu'; });
+    if (choice === 'cpu') own = own.filter(function (b) { return !L.BACKENDS[b].gpu; });
     else if (choice === 'js' && own.indexOf('js') >= 0) own = ['js'];
     return S.fallback ? own.concat(L.SOLVERS[S.fallback].backends) : own;
   };
@@ -125,6 +125,7 @@
     while (performance.now() - t0 < M.fitTestMs) {
       s.frame(amount, null);
       time += s.lastElapsed;
+      if (s.lost) break;
       if (++k % 4 === 0 || s.threaded) await s.sync();
     }
     await s.sync();

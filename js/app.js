@@ -1380,7 +1380,7 @@
       var rate = 0;
       try { rate = await L.speedTest(solver, S.sp); } catch (e) { console.warn(e); }
       showOverlay('');
-      if (rate > 0) {
+      if (rate > 0 && !solver.lost) { // a solver that stopped during the test gives no usable rate
         var fit = L.fitNy(rate, S.sp.uIn, maxCells);
         if (verify) fit = Math.min(fit, ny);
         L.saveFit(backend, fit);

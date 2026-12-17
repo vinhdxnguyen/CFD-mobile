@@ -98,7 +98,7 @@
       this.ch = null;
       this._dirty = { geometry: null, params: null, reset: null };
       this._want = 0; this._inFlight = null; this._scheduled = false;
-      this._id = 0; this._run = 0; this._stamp = 0;
+      this._id = 0; this._run = 0; this._stamp = 0; this._geoStamp = 0; this._watchTimer = 0;
       this._kernelGeo = null; this._spare = null;
       this._steps = 0; this._time = 0;
       this._fx = 0; this._fy = 0; this._fw = 0; this._fresh = false; this._diverged = false;
@@ -119,12 +119,20 @@
             settled = true; clearTimeout(timer);
             if (err) reject(err); else resolve();
           };
+          var ch = null; // messages and errors from a channel this solver has already dropped are ignored
           var onMessage = function (m) {
-            if (m.t === 'ready') done(m.ok ? null : new Error(m.error));
-            else self._onMessage(m);
+            if (ch && self.ch !== ch) return;
+            if (m.t === 'ready') {
+              var err = m.ok ? null : new Error(m.error);
+              if (err && m.grid) err.grid = true;
+              done(err);
+            } else self._onMessage(m);
           };
-          var onError = function (e) { if (settled) self._fail(e); else done(e); };
-          try { self.ch = threaded ? workerChannel(onMessage, onError) : localChannel(onMessage); } catch (e) { done(e); return; }
+          var onError = function (e) {
+            if (ch && self.ch !== ch) return;
+            if (settled) self._fail(e, true); else done(e);
+          };
+          try { ch = self.ch = threaded ? workerChannel(onMessage, onError) : localChannel(onMessage); } catch (e) { done(e); return; }
           self.threaded = threaded;
           self.budgetMs = threaded ? M.workerBudgetMs : M.cpuBudgetMs;
           if (threaded) timer = setTimeout(function () { done(new Error('the background worker did not answer')); }, M.workerStartMs);
@@ -133,23 +141,39 @@
       };
       var canThread = !KernelSolver.noWorker && typeof Worker === 'function' && typeof Blob === 'function' && typeof URL === 'function' && !!URL.createObjectURL;
       if (!canThread) return open(false);
-      return open(true).catch(function (e) {
+      return open(true).then(function () { self._watch(); }, function (e) {
         self._close();
+        if (e && e.grid) throw e; // the worker is fine, this grid is not: the page thread would fail the same way
         KernelSolver.noWorker = true; // do not wait for it again on this visit
         KernelSolver.workerNote = e && e.message ? e.message : String(e);
         return open(false);
       });
     }
 
+    /* A worker that stops answering (the browser dropped it) would leave a request in
+     * flight for good. Once a second, while the page is visible: the same request still
+     * unanswered after M.workerReplyMs counts as a worker failure. */
+    _watch() {
+      var self = this, seen = 0, ticks = 0;
+      this._watchTimer = setInterval(function () {
+        if (typeof document === 'object' && document.hidden) return;
+        var id = self._inFlight ? self._inFlight.id : 0;
+        if (!id || id !== seen) { seen = id; ticks = 0; return; }
+        if (++ticks * 1000 >= M.workerReplyMs) self._fail(new Error('the background worker stopped answering'), true);
+      }, 1000);
+    }
+
     _close() {
+      if (this._watchTimer) { clearInterval(this._watchTimer); this._watchTimer = 0; }
       if (this.ch) { try { this.ch.close(); } catch (e) { /* already gone */ } }
       this.ch = null; this._inFlight = null;
     }
 
-    _fail(e) {
+    /* workerFault: the worker itself failed (not the kernel in it), so later solvers stay on the page thread. */
+    _fail(e, workerFault) {
       if (this.lost) return;
       KernelSolver.failures++;
-      if (this.threaded) KernelSolver.noWorker = true;
+      if (workerFault && this.threaded) KernelSolver.noWorker = true;
       this.lost = { message: e && e.message ? e.message : String(e) };
       this._close();
       this._settle();
@@ -183,7 +207,7 @@
       var transfer = [];
       if (d.geometry) m.geometry = { mask: d.geometry.mask, aux: d.geometry.aux, modes: d.geometry.modes };
       if (this._spare) { m.buf = this._spare.buffer; transfer.push(m.buf); this._spare = null; }
-      this._inFlight = { id: m.id, geo: d.geometry };
+      this._inFlight = { id: m.id, geo: d.geometry, geoStamp: this._geoStamp };
       this._dirty = { geometry: null, params: null, reset: null };
       this._want = 0;
       this.ch.post(m, transfer);
@@ -193,6 +217,7 @@
       if (m.t === 'error') { this._fail(new Error(m.error)); return; }
       if (m.t !== 'frame' || !this._inFlight || m.id !== this._inFlight.id) return;
       if (this._inFlight.geo) this._kernelGeo = this._inFlight.geo;
+      var oldGeo = this._inFlight.geoStamp !== this._geoStamp; // the geometry changed after this request left
       this._inFlight = null;
       this.kernelBytes = m.bytes;
       if (m.buf) this._spare = new Float32Array(m.buf);
@@ -208,7 +233,7 @@
           this._fresh = true;
         }
         this._steps += m.steps; this._time += m.time;
-        this._fx += m.fx; this._fy += m.fy; this._fw += m.fw;
+        if (!oldGeo) { this._fx += m.fx; this._fy += m.fy; this._fw += m.fw; } // forces on the old shape are not the new one's
         if (m.steps && m.time > 0) { this.info.dt = m.time / m.steps; this.info.iters = m.iters / m.steps; }
         this.info.levels = m.levels; this.info.fluid = m.fluid;
         if (!m.ok) { this._diverged = true; this._fresh = true; }
@@ -217,7 +242,7 @@
       this._settle();
     }
 
-    setGeometry(geo) { super.setGeometry(geo); this._dirty.geometry = geo; this._schedule(); }
+    setGeometry(geo) { super.setGeometry(geo); this._dirty.geometry = geo; this._geoStamp++; this._fx = this._fy = this._fw = 0; this._schedule(); }
 
     setParams(sp) {
       super.setParams(sp);
@@ -241,7 +266,7 @@
 
     /* Ask for `amount` lattice time units (one request at a time) and draw the newest frame. */
     frame(amount, view) {
-      if (this.lost) return 0;
+      if (this.lost) { this.lastSteps = 0; this.lastElapsed = 0; return 0; }
       this._want = amount > 0 ? amount : 0;
       this._pump();
       this.lastSteps = this._steps; this.lastElapsed = this._time;

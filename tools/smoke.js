@@ -12,6 +12,7 @@
  *   no-worker   the browser has no workers: kernels on the page's thread
  *   deaf        the worker never answers: fall back to the page's thread after the start-up wait
  *   crash       the worker dies mid-run: the page rebuilds the solver
+ *   mute        the worker stops answering mid-run: the same, once the wait for a reply runs out
  *   no-wasm     the browser has no WebAssembly: JavaScript lattice Boltzmann
  */
 'use strict';
@@ -40,12 +41,12 @@ function workerClass(window, mode, live) {
     "parentPort.on('message', (d) => { if (onmessage) onmessage({ data: d }); });";
   return class FakeWorker {
     constructor(url) {
-      this.onmessage = null; this.onerror = null; this.sent = 0;
+      this.onmessage = null; this.onerror = null; this.sent = 0; this.got = 0;
       const blob = blobs.get(url);
       this.ready = blob.text().then((src) => {
         if (this.dead) return null;
         const w = new threads.Worker(shim + src, { eval: true });
-        w.on('message', (d) => { if (mode !== 'deaf' && this.onmessage) this.onmessage({ data: d }); });
+        w.on('message', (d) => { if (mode === 'deaf' || (mode === 'mute' && ++this.got > 40)) return; if (this.onmessage) this.onmessage({ data: d }); });
         w.on('error', (e) => { if (this.onerror) this.onerror({ message: e.message }); });
         live.add(w);
         return w;
@@ -93,6 +94,7 @@ async function runPage(mode) {
   await until('the page scripts', () => window.LBM && window.LBM.app && window.LBM.MODEL, 5000);
   const L = window.LBM, S = L.app.state, text = (id) => window.document.getElementById(id).textContent;
   if (mode === 'deaf') L.MODEL.workerStartMs = 300;
+  if (mode === 'mute') L.MODEL.workerReplyMs = 2000;
   const log = [];
   const check = (cond, msg) => { if (!cond) throw new Error(mode + ': ' + msg + (errors.length ? ' (' + errors.join('; ') + ')' : '')); };
   const settled = () => S.solver && !S.busy;
@@ -112,7 +114,7 @@ async function runPage(mode) {
   if (mode === 'worker') check(S.solver.threaded === true, 'expected a background worker');
   if (mode === 'no-worker' || mode === 'deaf') check(S.solver.threaded === false && /page thread/.test(first), 'expected the page thread');
   await runTo(0.3, 20000);
-  if (mode === 'crash') { // the stand-in worker is killed after its 40th message
+  if (mode === 'crash' || mode === 'mute') { // the stand-in worker is killed after its 40th message, or goes silent after its 40th answer
     await until('the restart after the worker died', () => settled() && /stopped/.test(S.notice || ''), 20000);
     check(S.solver.threaded === false, 'after a crash the solver should run on the page thread');
     log.push('note: ' + S.notice);
@@ -171,7 +173,7 @@ async function runPage(mode) {
 }
 
 (async () => {
-  const modes = process.argv[2] ? process.argv[2].split(',') : ['worker', 'no-worker', 'deaf', 'crash', 'no-wasm'];
+  const modes = process.argv[2] ? process.argv[2].split(',') : ['worker', 'no-worker', 'deaf', 'crash', 'mute', 'no-wasm'];
   for (const mode of modes) {
     const t0 = Date.now();
     const log = await runPage(mode);

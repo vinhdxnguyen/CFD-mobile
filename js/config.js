@@ -74,7 +74,8 @@ LBM.MODEL = {
   cpuBudgetMs: 22, // longest time spent on time steps per animation frame when they run on the page's thread
   workerBudgetMs: 30, // longest run of time steps in the background worker before it sends a frame back
   workerStartMs: 4000, // a worker that has not answered by then is given up for the page's thread
-  // Memory caps in cells: about 100 B per cell for lattice Boltzmann (WebAssembly or JavaScript), 200 B for finite volume.
+  workerReplyMs: 8000, // a request the worker has not answered for this long (page visible) counts as a worker failure
+  // Memory caps in cells: about 100 to 140 B per cell for lattice Boltzmann (JavaScript, WebAssembly), about 230 B for finite volume.
   maxCells: { 'wasm-lb': 2.5e6, 'wasm-fvm': 1.2e6, js: 2.5e6 },
   fitCrossSeconds: 12, // Auto grid: the flow should cross the domain in about this many seconds
   fitTestMs: 400, // length of the speed test behind the Auto grid

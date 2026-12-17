@@ -20,7 +20,8 @@
  *   setSampling(grid), grid, samples, sampleVersion   velocity vectors
  *   sync()                   resolves when the requested work is done (for timing)
  *   info, label              read-outs: dt and iters of the last steps, the hardware path
- *   memoryBytes()            solver memory in use, for the read-outs
+ *   memoryBytes()            solver memory in use (the benchmark reports it)
+ *   threaded                 true when the steps run off the page's thread and frames arrive later
  *   destroy(), lost          lost = { message } asks the page to rebuild the solver
  *
  * Drawing is not the solver's business: CPU-side solvers hand their cell
@@ -34,7 +35,7 @@
       this.method = method; this.backend = backend;
       this.nx = nx; this.ny = ny; this.N = nx * ny;
       this.geo = null; this.sp = null;
-      this.lost = null;
+      this.lost = null; this.threaded = false;
       this.grid = null; this.samples = null; this.sampleVersion = 0;
       this.lastElapsed = 0; this.lastSteps = 0;
       this.info = { dt: 1, iters: 0 };

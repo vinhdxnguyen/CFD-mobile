@@ -66,7 +66,7 @@ Every solver is a class on one base class, `LBM.Solver` (`js/solver-base.js`): s
 
 - **Methods and backends** are two small tables in `js/solvers.js`. `LBM.SOLVERS` describes a method (its backends in order of preference, its read-outs and warnings); `LBM.BACKENDS` describes where a solver runs (how to start it, how many cells fit). A new one, for example FVM on WebGPU, is one more class and one more entry.
 - **`WebGPUSolver`** (`js/lbm-webgpu.js`) steps and draws on the GPU.
-- **`KernelSolver`** (`js/solver-kernel.js`) drives the Rust library for both CPU methods. The library runs in a worker (`js/kernel-host.js`); the page sends it the case and how much lattice time to advance, and gets the fields back in a buffer that is handed over, not copied. Only one request is in flight, edits made meanwhile are merged into the next one, and frames from before a reset are dropped. If the worker cannot start, or stops, the same code runs on the page's thread instead, with a note.
+- **`KernelSolver`** (`js/solver-kernel.js`) drives the Rust library for both CPU methods. The library runs in a worker (`js/kernel-host.js`); the page sends it the case and how much lattice time to advance, and gets the fields back in a buffer that is handed over, not copied. Only one request is in flight, edits made meanwhile are merged into the next one, and frames from before a reset are dropped. If the worker cannot start, stops, or leaves a request unanswered for 8 s, the same code runs on the page's thread instead, with a note.
 - **`CpuSolver`** (`js/lbm-cpu.js`) is LB in plain JavaScript, kept as the last resort.
 - **Drawing is separate from solving.** The CPU solvers hand their fields to `CanvasFieldRenderer` (`js/render-canvas.js`); nothing is drawn while the fields and the view are unchanged, for example while paused.
 
@@ -418,7 +418,7 @@ tools/smoke.js        loads the page in jsdom (needs `npm install jsdom`) and dr
 - Sketched domains in the CPU solver: a full-frame rectangle, a converging-diverging nozzle, a tilted quadrilateral with a polygon object and a bent wall inside, and a circular domain, all stable, with the flow rate constant along the channel.
 - The validation runs above.
 - The CPU solvers after the move to one Rust library, in Node: both kernels step by step against the solvers they replace on all ten scenes (velocities within 5·10⁻⁵ U for LB and 6·10⁻⁹ U for FVM at a tight pressure tolerance), and `tools/bench.js` for forces, flow rate, speed and memory (`tools/baseline/`).
-- The page with the worker, in jsdom with a Node worker thread standing in for the browser's (`tools/smoke.js`): start-up with a worker, without one, with one that never answers and with one that dies mid-run, and with WebAssembly switched off; in each, grid changes, vectors, a burst of edits, reset, forces, the method switch and the JavaScript backend.
+- The page with the worker, in jsdom with a Node worker thread standing in for the browser's (`tools/smoke.js`): start-up with a worker, without one, with one that never answers, one that dies mid-run and one that goes silent mid-run, and with WebAssembly switched off; in each, grid changes, vectors, a burst of edits, reset, forces, the method switch and the JavaScript backend.
 
 **Not done:**
 
