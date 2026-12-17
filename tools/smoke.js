@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /*
- * Pocket Flow 2D: page smoke test in Node with jsdom (no browser, no GPU).
+ * Mobile App CFD: page smoke test in Node with jsdom (no browser, no GPU).
  *
  *   npm install jsdom          (once, anywhere on Node's module path)
  *   node tools/smoke.js

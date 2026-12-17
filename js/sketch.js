@@ -1,5 +1,5 @@
 /*
- * Pocket Flow 2D: freehand sketch recognition and sketched geometry.
+ * Mobile App CFD: freehand sketch recognition and sketched geometry.
  *
  * A stroke is a list of points [X, Y] in units of the domain height H
  * (X from 0 to MODEL.aspect, Y from 0 to 1, Y up). recognizeStroke fits it as

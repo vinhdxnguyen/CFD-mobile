@@ -1,5 +1,5 @@
 /*
- * Pocket Flow 2D: solver that runs a WebAssembly kernel (lattice Boltzmann or
+ * Mobile App CFD: solver that runs a WebAssembly kernel (lattice Boltzmann or
  * finite volume, from the Rust library in core/).
  *
  * The kernel lives behind LBM.kernelHost (kernel-host.js), normally in a

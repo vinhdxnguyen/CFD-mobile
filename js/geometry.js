@@ -1,5 +1,5 @@
 /*
- * Pocket Flow 2D: geometry and boundary data.
+ * Mobile App CFD: geometry and boundary data.
  *
  * Builds, for the current scene, objects and edge conditions:
  *   mask   one code per cell (LBM.MASK): fluid, solid object, solid wall,

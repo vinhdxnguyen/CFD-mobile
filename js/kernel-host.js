@@ -1,5 +1,5 @@
 /*
- * Pocket Flow 2D: host of the WebAssembly solver kernels.
+ * Mobile App CFD: host of the WebAssembly solver kernels.
  *
  * LBM.kernelHost(send) wraps one kernel of the Rust library in core/ (lattice
  * Boltzmann or finite volume) behind two messages. It normally runs in a

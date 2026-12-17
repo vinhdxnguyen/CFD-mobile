@@ -1,6 +1,6 @@
 {
- "name": "Pocket Flow 2D",
- "short_name": "Pocket Flow 2D",
+ "name": "Mobile App CFD",
+ "short_name": "Mobile App CFD",
  "start_url": "./",
  "scope": "./",
  "display": "standalone",

@@ -1,4 +1,4 @@
-//! Pocket Flow 2D: the CPU solver kernels, compiled to WebAssembly.
+//! Mobile App CFD: the CPU solver kernels, compiled to WebAssembly.
 //!
 //! Two kernels share one interface (`Kernel`) and one set of exports, so the
 //! page drives either of them through the same host code (js/kernel-host.js):

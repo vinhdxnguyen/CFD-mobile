@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /*
- * Pocket Flow 2D: solver benchmark and regression numbers, in Node (no browser).
+ * Mobile App CFD: solver benchmark and regression numbers, in Node (no browser).
  *
  *   node tools/bench.js [--impl new|legacy] [--root DIR] [--case NAME] [--out FILE]
  *

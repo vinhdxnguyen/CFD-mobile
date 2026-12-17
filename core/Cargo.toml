@@ -2,7 +2,7 @@
 name = "pocket_flow_core"
 version = "0.1.0"
 edition = "2021"
-description = "Pocket Flow 2D: lattice Boltzmann and finite volume solver kernels for WebAssembly"
+description = "Mobile App CFD: lattice Boltzmann and finite volume solver kernels for WebAssembly"
 license = "MIT"
 
 [lib]

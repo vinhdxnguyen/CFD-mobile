@@ -1,5 +1,5 @@
 /*
- * Pocket Flow 2D: user interface, main loop and force post-processing.
+ * Mobile App CFD: user interface, main loop and force post-processing.
  * Builds the controls from LBM.PARAMS and LBM.OBJ_PARAMS, keeps the settings,
  * the object list and a sketched domain in the URL hash (so a link reproduces
  * a case), draws velocity vectors and the sketch on an overlay canvas, turns
