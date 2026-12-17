@@ -1,7 +1,7 @@
 {
  "impl": "legacy",
  "node": "v22.23.5",
- "date": "2026-12-17T10:09:33.761Z",
+ "date": "2026-12-17T10:56:53.451Z",
  "results": [
   {
    "name": "cyl-lb-96",
@@ -11,11 +11,11 @@
    "steps": 7130,
    "latticeTime": 7130,
    "tStar": 30.021,
-   "seconds": 28.81,
-   "msPerStep": 4.041,
-   "cellUpdatesPerSec": 5701421,
-   "stepsCellsPerSec": 5701421,
-   "secondsPerCrossing": 12.1,
+   "seconds": 6.91,
+   "msPerStep": 0.969,
+   "cellUpdatesPerSec": 23783608,
+   "stepsCellsPerSec": 23783608,
+   "secondsPerCrossing": 2.9,
    "itersPerStep": 0,
    "bytes": 2396160,
    "bytesPerCell": 104,
@@ -51,7 +51,7 @@
     ]
    ],
    "half": {
-    "seconds": 13.53,
+    "seconds": 3.53,
     "steps": 3570
    }
   },
@@ -63,11 +63,11 @@
    "steps": 3258,
    "latticeTime": 7143.5,
    "tStar": 30.078,
-   "seconds": 10.33,
-   "msPerStep": 3.17,
-   "cellUpdatesPerSec": 15937509,
-   "stepsCellsPerSec": 7268748,
-   "secondsPerCrossing": 4.3,
+   "seconds": 10.08,
+   "msPerStep": 3.095,
+   "cellUpdatesPerSec": 16321948,
+   "stepsCellsPerSec": 7444082,
+   "secondsPerCrossing": 4.2,
    "itersPerStep": 1.5,
    "bytes": 14524416,
    "bytesPerCell": 630,
@@ -103,7 +103,7 @@
     ]
    ],
    "half": {
-    "seconds": 4.31,
+    "seconds": 4.13,
     "steps": 1610
    }
   },
@@ -115,11 +115,11 @@
    "steps": 4810,
    "latticeTime": 4810,
    "tStar": 4.008,
-   "seconds": 19.32,
-   "msPerStep": 4.017,
-   "cellUpdatesPerSec": 5736291,
-   "stepsCellsPerSec": 5736291,
-   "secondsPerCrossing": 12,
+   "seconds": 5.01,
+   "msPerStep": 1.042,
+   "cellUpdatesPerSec": 22101266,
+   "stepsCellsPerSec": 22101266,
+   "secondsPerCrossing": 3.1,
    "itersPerStep": 0,
    "bytes": 2396160,
    "bytesPerCell": 104,
@@ -155,7 +155,7 @@
     ]
    ],
    "half": {
-    "seconds": 9.31,
+    "seconds": 2.49,
     "steps": 2400
    }
   },
@@ -167,11 +167,11 @@
    "steps": 10528,
    "latticeTime": 4804,
    "tStar": 4.003,
-   "seconds": 24.73,
-   "msPerStep": 2.349,
-   "cellUpdatesPerSec": 4476069,
-   "stepsCellsPerSec": 9809285,
-   "secondsPerCrossing": 15.4,
+   "seconds": 23.79,
+   "msPerStep": 2.26,
+   "cellUpdatesPerSec": 4652586,
+   "stepsCellsPerSec": 10196121,
+   "secondsPerCrossing": 14.9,
    "itersPerStep": 0.81,
    "bytes": 14196736,
    "bytesPerCell": 616,
@@ -207,7 +207,7 @@
     ]
    ],
    "half": {
-    "seconds": 11.39,
+    "seconds": 10.65,
     "steps": 3510
    }
   },
@@ -219,11 +219,11 @@
    "steps": 1362,
    "latticeTime": 2329.6,
    "tStar": 6.012,
-   "seconds": 2.31,
-   "msPerStep": 1.699,
-   "cellUpdatesPerSec": 23199736,
-   "stepsCellsPerSec": 13563992,
-   "secondsPerCrossing": 3,
+   "seconds": 2.25,
+   "msPerStep": 1.65,
+   "cellUpdatesPerSec": 23885954,
+   "stepsCellsPerSec": 13965198,
+   "secondsPerCrossing": 2.9,
    "itersPerStep": 1.16,
    "bytes": 11575296,
    "bytesPerCell": 502,
@@ -259,7 +259,7 @@
     ]
    ],
    "half": {
-    "seconds": 1.28,
+    "seconds": 1.24,
     "steps": 610
    }
   },
@@ -271,11 +271,11 @@
    "steps": 2000,
    "latticeTime": 2000,
    "tStar": 4,
-   "seconds": 34.25,
-   "msPerStep": 17.124,
-   "cellUpdatesPerSec": 5839907,
-   "stepsCellsPerSec": 5839907,
-   "secondsPerCrossing": 107,
+   "seconds": 10.1,
+   "msPerStep": 5.05,
+   "cellUpdatesPerSec": 19800021,
+   "stepsCellsPerSec": 19800021,
+   "secondsPerCrossing": 31.6,
    "itersPerStep": 0,
    "bytes": 10400000,
    "bytesPerCell": 104,
@@ -311,7 +311,7 @@
     ]
    ],
    "half": {
-    "seconds": 17.15,
+    "seconds": 5.05,
     "steps": 1000
    }
   },
@@ -323,11 +323,11 @@
    "steps": 1250,
    "latticeTime": 2032.4,
    "tStar": 4.065,
-   "seconds": 14.89,
-   "msPerStep": 11.916,
-   "cellUpdatesPerSec": 13645550,
-   "stepsCellsPerSec": 8392378,
-   "secondsPerCrossing": 45.8,
+   "seconds": 15.07,
+   "msPerStep": 12.057,
+   "cellUpdatesPerSec": 13485023,
+   "stepsCellsPerSec": 8293650,
+   "secondsPerCrossing": 46.3,
    "itersPerStep": 1.23,
    "bytes": 57829888,
    "bytesPerCell": 578,
@@ -363,7 +363,7 @@
     ]
    ],
    "half": {
-    "seconds": 8.96,
+    "seconds": 9.23,
     "steps": 625
    }
   }

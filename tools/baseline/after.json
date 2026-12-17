@@ -1,0 +1,371 @@
+{
+ "impl": "new",
+ "node": "v22.23.5",
+ "date": "2026-12-17T10:57:25.231Z",
+ "results": [
+  {
+   "name": "cyl-lb-96",
+   "label": "LB, WebAssembly SIMD, page thread (after)",
+   "grid": "240x96",
+   "cells": 23040,
+   "steps": 7130,
+   "latticeTime": 7130,
+   "tStar": 30.021,
+   "seconds": 1.21,
+   "msPerStep": 0.17,
+   "cellUpdatesPerSec": 135634945,
+   "stepsCellsPerSec": 135634945,
+   "secondsPerCrossing": 0.5,
+   "itersPerStep": 0,
+   "bytes": 4157440,
+   "bytesPerCell": 180,
+   "cd": 1.6575,
+   "cl": 0.0038,
+   "flowRate": 0.9856,
+   "kineticEnergy": 1.12742,
+   "probes": [
+    [
+     0.99391,
+     -0.19715,
+     0.14595
+    ],
+    [
+     0.99747,
+     0.21505,
+     -0.5607
+    ],
+    [
+     0.99699,
+     1.36714,
+     0.03627
+    ],
+    [
+     0.99584,
+     0.87313,
+     0.04582
+    ],
+    [
+     0.99838,
+     0.73282,
+     -0.4862
+    ]
+   ],
+   "half": {
+    "seconds": 0.61,
+    "steps": 3570
+   }
+  },
+  {
+   "name": "cyl-fvm-96",
+   "label": "FVM, WebAssembly SIMD, page thread (after)",
+   "grid": "240x96",
+   "cells": 23040,
+   "steps": 3255,
+   "latticeTime": 7142.9,
+   "tStar": 30.076,
+   "seconds": 5.19,
+   "msPerStep": 1.593,
+   "cellUpdatesPerSec": 31729241,
+   "stepsCellsPerSec": 14458836,
+   "secondsPerCrossing": 2.2,
+   "itersPerStep": 1.48,
+   "bytes": 6057984,
+   "bytesPerCell": 263,
+   "cd": 1.61,
+   "cl": -0.0128,
+   "flowRate": 1,
+   "kineticEnergy": 1.15189,
+   "probes": [
+    [
+     0.99208,
+     -0.20446,
+     -0.29852
+    ],
+    [
+     0.99582,
+     0.66505,
+     -0.34561
+    ],
+    [
+     1.00208,
+     0.74863,
+     -0.08836
+    ],
+    [
+     0.9997,
+     0.80789,
+     0.43934
+    ],
+    [
+     0.99801,
+     0.79363,
+     -0.29111
+    ]
+   ],
+   "half": {
+    "seconds": 2.14,
+    "steps": 1610
+   }
+  },
+  {
+   "name": "baffles-lb-96",
+   "label": "LB, WebAssembly SIMD, page thread (after)",
+   "grid": "240x96",
+   "cells": 23040,
+   "steps": 4810,
+   "latticeTime": 4810,
+   "tStar": 4.008,
+   "seconds": 0.86,
+   "msPerStep": 0.178,
+   "cellUpdatesPerSec": 129572458,
+   "stepsCellsPerSec": 129572458,
+   "secondsPerCrossing": 0.5,
+   "itersPerStep": 0,
+   "bytes": 4157440,
+   "bytesPerCell": 180,
+   "cd": null,
+   "cl": null,
+   "flowRate": 0.4673,
+   "kineticEnergy": 0.90008,
+   "probes": [
+    [
+     1,
+     0,
+     0
+    ],
+    [
+     1.10608,
+     0.15216,
+     -1.35658
+    ],
+    [
+     1.07486,
+     1.45398,
+     -1.82318
+    ],
+    [
+     1.04539,
+     0.50721,
+     2.13488
+    ],
+    [
+     0.99945,
+     -0.08664,
+     0.22452
+    ]
+   ],
+   "half": {
+    "seconds": 0.43,
+    "steps": 2400
+   }
+  },
+  {
+   "name": "baffles-fvm-96",
+   "label": "FVM, WebAssembly SIMD, page thread (after)",
+   "grid": "240x96",
+   "cells": 23040,
+   "steps": 10528,
+   "latticeTime": 4804,
+   "tStar": 4.003,
+   "seconds": 12.96,
+   "msPerStep": 1.231,
+   "cellUpdatesPerSec": 8540908,
+   "stepsCellsPerSec": 18717363,
+   "secondsPerCrossing": 8.1,
+   "itersPerStep": 0.82,
+   "bytes": 6123520,
+   "bytesPerCell": 266,
+   "cd": 0,
+   "cl": 0,
+   "flowRate": 1.0001,
+   "kineticEnergy": 5.54819,
+   "probes": [
+    [
+     1,
+     0,
+     0
+    ],
+    [
+     1.63293,
+     0.49618,
+     -3.67412
+    ],
+    [
+     1.47346,
+     3.27178,
+     -4.83787
+    ],
+    [
+     1.28366,
+     0.98984,
+     4.91527
+    ],
+    [
+     1.00024,
+     -0.24801,
+     0.17258
+    ]
+   ],
+   "half": {
+    "seconds": 5.71,
+    "steps": 3510
+   }
+  },
+  {
+   "name": "ubend-fvm-96",
+   "label": "FVM, WebAssembly SIMD, page thread (after)",
+   "grid": "240x96",
+   "cells": 23040,
+   "steps": 1362,
+   "latticeTime": 2329.6,
+   "tStar": 6.012,
+   "seconds": 1.41,
+   "msPerStep": 1.038,
+   "cellUpdatesPerSec": 37979950,
+   "stepsCellsPerSec": 22205425,
+   "secondsPerCrossing": 1.8,
+   "itersPerStep": 1.16,
+   "bytes": 5992448,
+   "bytesPerCell": 260,
+   "cd": 0,
+   "cl": 0,
+   "flowRate": 0,
+   "kineticEnergy": 0.73453,
+   "probes": [
+    [
+     1,
+     0,
+     0
+    ],
+    [
+     1,
+     0,
+     0
+    ],
+    [
+     1.0225,
+     1.29958,
+     0.00379
+    ],
+    [
+     1,
+     0,
+     0
+    ],
+    [
+     0.9918,
+     0.1358,
+     1.09353
+    ]
+   ],
+   "half": {
+    "seconds": 0.81,
+    "steps": 610
+   }
+  },
+  {
+   "name": "cyl-lb-200",
+   "label": "LB, WebAssembly SIMD, page thread (after)",
+   "grid": "500x200",
+   "cells": 100000,
+   "steps": 2000,
+   "latticeTime": 2000,
+   "tStar": 4,
+   "seconds": 1.32,
+   "msPerStep": 0.66,
+   "cellUpdatesPerSec": 151497478,
+   "stepsCellsPerSec": 151497478,
+   "secondsPerCrossing": 4.1,
+   "itersPerStep": 0,
+   "bytes": 13672192,
+   "bytesPerCell": 137,
+   "cd": 1.7215,
+   "cl": -0.0125,
+   "flowRate": 1.2277,
+   "kineticEnergy": 1.11615,
+   "probes": [
+    [
+     1.04401,
+     0.26809,
+     -0.01165
+    ],
+    [
+     1.02008,
+     1.06318,
+     0.00483
+    ],
+    [
+     1.01999,
+     1.06778,
+     0.01398
+    ],
+    [
+     1.00242,
+     1.21175,
+     0.00015
+    ],
+    [
+     0.99967,
+     1.235,
+     0.00049
+    ]
+   ],
+   "half": {
+    "seconds": 0.66,
+    "steps": 1000
+   }
+  },
+  {
+   "name": "cyl-fvm-200",
+   "label": "FVM, WebAssembly SIMD, page thread (after)",
+   "grid": "500x200",
+   "cells": 100000,
+   "steps": 1250,
+   "latticeTime": 2032.4,
+   "tStar": 4.065,
+   "seconds": 8.68,
+   "msPerStep": 6.944,
+   "cellUpdatesPerSec": 23415753,
+   "stepsCellsPerSec": 14401315,
+   "secondsPerCrossing": 26.7,
+   "itersPerStep": 1.23,
+   "bytes": 22781696,
+   "bytesPerCell": 228,
+   "cd": 1.7313,
+   "cl": 0.0139,
+   "flowRate": 1,
+   "kineticEnergy": 1.06207,
+   "probes": [
+    [
+     0.99168,
+     -0.482,
+     -0.01836
+    ],
+    [
+     1.00038,
+     0.96068,
+     0.00706
+    ],
+    [
+     1.00013,
+     0.99444,
+     0.03785
+    ],
+    [
+     1.00008,
+     1.00028,
+     -0.00319
+    ],
+    [
+     1.00008,
+     0.99988,
+     -0.00123
+    ]
+   ],
+   "half": {
+    "seconds": 5.24,
+    "steps": 625
+   }
+  }
+ ]
+}

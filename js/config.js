@@ -2,9 +2,9 @@
  * Pocket Flow 2D: shared configuration.
  *
  * Every model constant, user parameter, scene preset, object type, field
- * definition and colour map lives in this file, so the WebGPU solver, the
- * JavaScript solver and the UI all read the same numbers. Nothing numeric is
- * hard-coded elsewhere except the D2Q9 lattice itself.
+ * definition and colour map lives in this file, so every solver and the UI
+ * read the same numbers. Nothing numeric is hard-coded elsewhere except the
+ * D2Q9 lattice itself (the WebAssembly kernels in core/ carry their own copy).
  *
  * Units: unless a name says otherwise, quantities are in lattice units
  * (cell size dx = 1, time step dt = 1, reference density rho0 = 1).
@@ -71,12 +71,15 @@ LBM.MODEL = {
   vectorMaxLen: 1.4, // longest arrow, in sample spacings
   vectorMinSpeed: 0.03, // no arrow below this |u|/U (inside solids, dead zones)
   maxSamples: 4096, // upper bound on velocity-vector samples
-  cpuBudgetMs: 22, // longest CPU time spent on time steps per animation frame
-  // Finite volume solver (js/lbm-fvm.js): time step dt = min(cfl / (|u|max + |v|max), 0.1 / nu_max, dtMax),
-  // pressure solve to a divergence below tol * U per cell, at most maxIter iterations per step.
-  maxCells: { cpu: 2.5e6, wasm: 1.2e6 }, // memory caps: about 110 B per cell for JavaScript LB, 300 B for FVM
+  cpuBudgetMs: 22, // longest time spent on time steps per animation frame when they run on the page's thread
+  workerBudgetMs: 30, // longest run of time steps in the background worker before it sends a frame back
+  workerStartMs: 4000, // a worker that has not answered by then is given up for the page's thread
+  // Memory caps in cells: about 100 B per cell for lattice Boltzmann (WebAssembly or JavaScript), 200 B for finite volume.
+  maxCells: { 'wasm-lb': 2.5e6, 'wasm-fvm': 1.2e6, js: 2.5e6 },
   fitCrossSeconds: 12, // Auto grid: the flow should cross the domain in about this many seconds
   fitTestMs: 400, // length of the speed test behind the Auto grid
+  // Finite volume solver (core/src/fvm.rs): time step dt = min(cfl / (|u|max + |v|max), 0.1 / nu_max, dtMax),
+  // pressure solve to a divergence below tol * U per cell, at most maxIter iterations per step.
   fvm: { cfl: 0.4, dtMax: 4, tol: 1e-4, maxIter: 400, spongeNuMax: 0.03 },
   gpuReadEvery: 4, // read forces and vectors back from the GPU every n frames
   gpuMaxInFlight: 2, // frames of GPU work allowed in the queue
@@ -84,12 +87,15 @@ LBM.MODEL = {
   maxObjects: 24,
 };
 
-/* Defaults that depend on the backend. Grid height H in cells, steps per frame. */
+/* Defaults that depend on the backend (ids as in LBM.BACKENDS, solvers.js). Grid height H in cells
+ * before the Auto grid has sized it, lattice time units asked for per frame, and the amount per
+ * request in the Auto grid's speed test. */
 LBM.BACKEND_DEFAULTS = {
-  // maxRenderPixels caps the field canvas (canvas pixels, not cells), so the CPU path keeps its frame rate.
-  webgpu: { ny: 160, spf: 30, maxRenderPixels: 4e6 },
-  cpu: { ny: 96, spf: 10, maxRenderPixels: 5e5 },
-  wasm: { ny: 96, spf: 40, maxRenderPixels: 5e5 }, // finite volume; spf: lattice time units per frame
+  // maxRenderPixels caps the field canvas (canvas pixels, not cells), so the 2D canvas path keeps its frame rate.
+  webgpu: { ny: 160, spf: 30, test: 50, maxRenderPixels: 4e6 },
+  'wasm-lb': { ny: 128, spf: 40, test: 40, maxRenderPixels: 5e5 },
+  'wasm-fvm': { ny: 96, spf: 40, test: 20, maxRenderPixels: 5e5 },
+  js: { ny: 96, spf: 10, test: 10, maxRenderPixels: 5e5 },
 };
 
 LBM.FLUIDS = {
@@ -431,7 +437,7 @@ function lbmEdgeParams() {
  *   when: show the control only if this returns true
  */
 LBM.METHODS = {
-  lb: { label: 'Lattice Boltzmann (LB)', short: 'LB' },
+  lb: { label: 'Lattice Boltzmann (LB)', short: 'LB', lattice: true }, // lattice: the lattice speed U is a free choice
   fvm: { label: 'Finite volume (FVM, WebAssembly)', short: 'FVM' },
 };
 
@@ -451,13 +457,13 @@ LBM.PARAMS = [
   { key: 'spf', group: 'display', type: 'range', label: 'Time steps per frame (0 = auto)', min: 0, max: 120, step: 1, def: 0, apply: 'none' },
 
   { key: 'uLB', group: 'model', type: 'range', label: 'Lattice reference speed U (Ma = U·√3)', min: 0.02, max: 0.15, step: 0.005, def: 0.08, apply: 'live',
-    when: function (p) { return p.method !== 'fvm'; } },
+    when: function (p) { return !!LBM.METHODS[p.method].lattice; } },
   { key: 'cs', group: 'model', type: 'range', label: 'Smagorinsky constant Cs (0 = off)', min: 0, max: 0.2, step: 0.01, def: 0.1, apply: 'live' },
   { key: 'sponge', group: 'model', type: 'check', label: 'Sponge layer at outflow edges', def: true, apply: 'geometry' },
   { key: 'ny', group: 'model', type: 'select', label: 'Grid height H in cells (length = 2.5 H)',
     options: lbmGridOptions(), def: 'auto', apply: 'reset' },
-  { key: 'backend', group: 'model', type: 'select', label: 'Compute backend', options: { auto: 'Auto (WebGPU if available)', webgpu: 'WebGPU (GPU)', cpu: 'JavaScript (CPU)' }, def: 'auto', apply: 'reset',
-    when: function (p) { return p.method !== 'fvm'; } },
+  { key: 'backend', group: 'model', type: 'select', label: 'Compute backend', options: { auto: 'Auto (WebGPU if available)', webgpu: 'WebGPU (GPU)', cpu: 'WebAssembly (CPU)', js: 'JavaScript (CPU, slowest)' }, def: 'auto', apply: 'reset',
+    when: function (p) { return LBM.SOLVERS[p.method].backends.length > 1; } },
 
   { key: 'fluid', group: 'units', type: 'select', label: 'Fluid', options: lbmOptions(LBM.FLUIDS, 'label'), def: 'water', apply: 'units' },
   { key: 'Lphys', group: 'units', type: 'log', label: 'Physical reference length L', unit: 'm', min: 0.001, max: 10, def: 0.05, apply: 'units', sig: 2 },

@@ -269,9 +269,7 @@
     if (note) {
       note.textContent = dom
         ? 'These are the edges of the sketched domain. Pick an edge here, or in the BCs step tap it on the picture. Slanted and curved edges are followed by a staircase of cells; fixed velocity points along each edge\'s inward normal. Delete the domain to go back to the four box edges.'
-        : (S.p.method === 'fvm'
-          ? 'Finite volume: fixed velocity sets the face velocity, fixed pressure sets the pressure in the boundary cells, zero gradient copies the inner face velocity. '
-          : 'Lattice Boltzmann: velocity and pressure are fixed by equilibrium populations; zero gradient copies the inner cell. ') +
+        : (L.SOLVERS[S.p.method] || L.SOLVERS.lb).bcNote +
           'Periodic edges come in pairs: setting one edge periodic sets the opposite edge too.';
     }
     refreshDomainBcs();
@@ -1317,7 +1315,7 @@
 
   /* ---------- solver lifecycle ---------- */
 
-  function autoSpf() { return L.BACKEND_DEFAULTS[S.backend || 'cpu'].spf; }
+  function autoSpf() { return L.BACKEND_DEFAULTS[S.backend || 'js'].spf; }
   function spf() { return S.p.spf || autoSpf(); }
 
   function freshCanvas() {
@@ -1329,23 +1327,27 @@
     return c;
   }
 
-  /* Backends to try, in order: the method's own (the chosen LB backend first),
-   * then lattice Boltzmann as the fallback for FVM. */
-  function backendOrder() {
-    var own = L.SOLVERS[S.p.method === 'fvm' ? 'fvm' : 'lb'].backends.slice();
-    if (S.p.method !== 'fvm') {
-      if (S.p.backend === 'cpu') own = ['cpu'];
-      return own;
-    }
-    return own.concat(['webgpu', 'cpu']);
+  /* Build the solver: the first backend on the method's list that starts here (see
+   * LBM.backendOrder). With the grid on Auto, a speed test sizes the grid on the first
+   * run with a backend (or when `refit` asks), and `verify` repeats it once on the
+   * chosen grid, where it can only step down: big grids run slower per cell. */
+  async function createSolver(refit, verify) {
+    if (S.busy) { S.createAgain = true; return; } // a setting changed while a solver was starting: start over afterwards
+    S.busy = true;
+    var again = null;
+    try { again = await buildSolver(refit, verify); } finally { S.busy = false; }
+    if (S.createAgain) { S.createAgain = false; again = again || []; }
+    if (again) return createSolver(again[0], again[1]);
+    refreshControls();
+    updateLegend();
+    updateStats(true);
   }
 
-  async function createSolver(refit) {
-    if (S.busy) return;
-    S.busy = true;
+  /* One attempt. Returns null when the solver is ready, or the [refit, verify] to try again with. */
+  async function buildSolver(refit, verify) {
     if (S.solver) { try { S.solver.destroy(); } catch (err) { console.warn(err); } S.solver = null; }
     var notes = [], solver = null, backend = null, nx = 0, ny = 0, maxCells = 0;
-    var order = backendOrder();
+    var order = L.backendOrder(S.p.method, S.p.backend);
     for (var i = 0; i < order.length && !solver; i++) {
       var b = order[i], B = L.BACKENDS[b];
       try {
@@ -1361,35 +1363,33 @@
         backend = b;
       } catch (e) {
         var why = e && e.message ? e.message : String(e);
-        notes.push(B.method === 'fvm'
-          ? 'The finite volume solver could not start here (' + why + '), so lattice Boltzmann is running instead.'
-          : b === 'webgpu' ? 'WebGPU is not available here (' + why + '), so the JavaScript solver is running on a smaller grid.'
-          : 'The ' + B.label + ' solver could not start (' + why + ').');
+        notes.push(L.SOLVERS[B.method].label + ' on ' + B.label + ' could not start here (' + why + ').');
       }
     }
-    if (!solver) { S.busy = false; showOverlay('No solver could start in this browser.'); return; }
-    S.solver = solver; S.backend = backend; S.method = solver.method; S.nx = nx; S.ny = ny; S.notice = notes.join(' ');
+    if (!solver) { showOverlay('No solver could start in this browser.'); return null; }
+    if (notes.length) notes.push(L.SOLVERS[solver.method].label + ' on ' + L.BACKENDS[backend].label + ' is running instead.');
+    S.solver = solver; S.backend = backend; S.method = solver.method; S.nx = nx; S.ny = ny;
+    if (S.lostNote) { notes.unshift(S.lostNote); S.lostNote = ''; }
+    S.notice = notes.join(' ');
     rebuildGeometry();
     updateSampling();
     resetFlow();
     // Auto grid: a speed test on the first run with this backend picks the grid for this device.
-    if (S.p.ny === 'auto' && (refit || !L.savedFit(backend))) {
+    if (S.p.ny === 'auto' && (refit || verify || !L.savedFit(backend))) {
       showOverlay('Sizing the grid for this device…');
       var rate = 0;
       try { rate = await L.speedTest(solver, S.sp); } catch (e) { console.warn(e); }
       showOverlay('');
       if (rate > 0) {
         var fit = L.fitNy(rate, S.sp.uIn, maxCells);
+        if (verify) fit = Math.min(fit, ny);
         L.saveFit(backend, fit);
         S.fit = { backend: backend, ny: fit, rate: rate };
-        if (fit !== ny) { S.busy = false; return createSolver(); }
+        if (fit !== ny) return [false, !verify];
       }
       resetFlow();
     }
-    S.busy = false;
-    refreshControls();
-    updateLegend();
-    updateStats(true);
+    return null;
   }
 
   function rebuildGeometry() {
@@ -1413,7 +1413,7 @@
   function resetFlow() {
     S.tStar = 0; S.steps = 0; S.time = 0; S.unstable = null;
     applySim();
-    S.solver.reset(S.solver.method === 'fvm' ? null : L.initialPopulations(S.geo, S.sp));
+    S.solver.reset();
     clearHistory();
     showOverlay('');
     updatePlayButton();
@@ -1446,7 +1446,7 @@
   // ratio (no browser upscaling, so no blur), capped by renderScaleMax and the backend's pixel budget.
   function renderScale() {
     var nx = S.geo.nx, ny = S.geo.ny, w = $('view').clientWidth * (window.devicePixelRatio || 1);
-    var cap = Math.floor(Math.sqrt(L.BACKEND_DEFAULTS[S.backend || 'cpu'].maxRenderPixels / (nx * ny)));
+    var cap = Math.floor(Math.sqrt(L.BACKEND_DEFAULTS[S.backend || 'js'].maxRenderPixels / (nx * ny)));
     var k = w > 0 ? Math.ceil(w / nx) : 2;
     return Math.max(1, Math.min(k, L.MODEL.renderScaleMax, cap));
   }
@@ -1465,8 +1465,7 @@
     var n = 0;
     try { n = s.frame(want, viewParams()); } catch (e) { fail(e); return; }
     if (n) {
-      // LB: one step is one lattice time unit; FVM steps have their own dt (lastElapsed lattice time units in all).
-      var adv = s.method === 'fvm' ? s.lastElapsed : n;
+      var adv = s.lastElapsed; // lattice time units covered by these steps (one each for LB, the step's own dt for FVM)
       S.steps += n; S.perf.steps += n; S.perf.time += adv; S.time += adv;
       S.tStar += (adv * S.sp.uIn) / S.geo.Lcells;
     }
@@ -1478,7 +1477,8 @@
   }
 
   function recoverLost(info) {
-    S.notice = 'The GPU device was reset (' + (info.message || 'device lost') + '); restarting.';
+    S.lostNote = 'The solver stopped (' + (info.message || 'device lost') + ') and was restarted.';
+    try { S.solver.destroy(); } catch (err) { /* already gone */ }
     S.solver = null;
     createSolver();
   }
@@ -1553,16 +1553,12 @@
     S.lastStats = now;
     var sp = S.sp, geo = S.geo, N = S.nx * S.ny;
 
-    var fvm = S.method === 'fvm';
-    setText('st-backend', (fvm ? 'FVM · WebAssembly' : 'LB · ' + (S.backend === 'webgpu' ? 'WebGPU' : 'JavaScript')) + ' · ' + S.nx + '×' + S.ny);
-    setText('st-speed', fvm
-      ? Math.round(S.perf.sps) + ' steps/s · ' + Math.round(S.perf.tps || 0) + ' lattice time units/s'
-      : Math.round(S.perf.sps) + ' steps/s · ' + (S.perf.sps * N / 1e6).toFixed(1) + ' MLUPS');
+    var D = L.SOLVERS[S.method], st = D.stats(sp, S.solver, S.steps > 0);
+    setText('st-backend', D.short + ' · ' + S.solver.label + ' · ' + S.nx + '×' + S.ny);
+    setText('st-speed', D.speed(S.perf, N));
     setText('st-time', S.tStar.toFixed(1));
-    setText('st-tau-name', fvm ? 'Time step Δt · pressure iterations' : 'τ₀');
-    setText('st-tau', fvm ? (S.solver && S.steps ? (S.solver.lastElapsed / Math.max(1, S.solver.lastSteps || 1)).toFixed(2) : '–') + ' · ' + (S.solver && S.solver.lastIters ? S.solver.lastIters.toFixed(0) : '–') : sp.tau0.toFixed(4));
-    setText('st-mach-name', fvm ? 'Cell Péclet U·h/ν' : 'Peak inflow Ma');
-    setText('st-mach', fvm ? (sp.uIn / sp.nu).toFixed(2) : sp.machPeak.toFixed(3));
+    setText('st-tau-name', st[0].name); setText('st-tau', st[0].value);
+    setText('st-mach-name', st[1].name); setText('st-mach', st[1].value);
     setText('st-L', geo.Lcells + ' cells');
     var lab = $('st-L-name');
     if (lab) setText('st-L-name', 'L = ' + geo.lrefName);
@@ -1593,16 +1589,7 @@
     if (S.notice) w.push(S.notice);
     if (!geo.flow.driven) w.push('Nothing drives the flow: set an edge to fixed velocity, or two edges to fixed pressure with different Cp.');
     else if (geo.flow.inflow && !geo.flow.outflow) w.push('Fluid flows in but has no way out. Set an outlet edge to fixed pressure or zero gradient.');
-    var fvm = S.method === 'fvm';
-    if (fvm) {
-      var pe = sp.uIn / sp.nu;
-      if (pe > M.pecletWarn && !(S.p.cs > 0)) w.push('Cell Péclet number U·h/ν = ' + pe.toFixed(1) + ' with Cs off: the limiter keeps the advection bounded but adds numerical diffusion. Raise the grid or Cs.');
-    } else if (sp.tau0 < M.tauWarn) {
-      w.push(S.p.cs > 0
-        ? 'τ = ' + sp.tau0.toFixed(4) + ' is close to ½. The Smagorinsky term carries the stability, so the effective Reynolds number is lower than the set value.'
-        : 'τ = ' + sp.tau0.toFixed(4) + ' is close to ½ and Cs is off, so the run may diverge. Raise Cs, the grid or U, or lower Re.');
-    }
-    if (!fvm && sp.machPeak > M.machWarn) w.push('Peak inflow Mach number ' + sp.machPeak.toFixed(2) + ': the compressibility error grows with Ma². Lower U or the edge velocity.');
+    w = w.concat(L.SOLVERS[S.method].warnings(sp, S.p));
     if (geo.Lcells < M.minBodyCellsWarn) w.push('L is only ' + geo.Lcells + ' cells, so the boundary layers are under-resolved. Raise the grid or the object size.');
     var host = $('warnings'), html = w.map(function (s) { return '<li>' + s.replace(/</g, '&lt;') + '</li>'; }).join('');
     if (host.innerHTML !== html) host.innerHTML = html;

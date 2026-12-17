@@ -2,8 +2,10 @@
 
 A phone-friendly 2D flow simulator that runs entirely in the browser, with two solver methods for the same cases:
 
-- **Lattice Boltzmann (LB):** D2Q9 BGK on the GPU through WebGPU, with a plain JavaScript fallback on the CPU.
-- **Finite volume (FVM):** incompressible Navier–Stokes on a staggered grid with a projection method and a multigrid-preconditioned pressure solve, written in Rust and compiled to WebAssembly.
+- **Lattice Boltzmann (LB):** D2Q9 BGK on the GPU through WebGPU, with a WebAssembly fallback on the CPU (and plain JavaScript as the last resort).
+- **Finite volume (FVM):** incompressible Navier–Stokes on a staggered grid with a projection method and a multigrid-preconditioned pressure solve, on the CPU in WebAssembly.
+
+The two CPU solvers are one Rust library (`core/`), compiled to WebAssembly, and run in a background worker so the page stays responsive while they step.
 
 Pick the method under **Scene → Solver method**. You sketch the flow domain and the obstacles with a finger (or start from a preset scene), set a boundary condition on each edge, and watch contours of |u|, vorticity, pressure or a velocity component, with velocity vectors on top, plus Cd, Cl and the Strouhal number.
 
@@ -11,13 +13,13 @@ It is meant for trends: what happens to the wake when Re doubles, how a tube ban
 
 ## Running and deploying
 
-There is no backend, and the page needs no build step to run. It is static HTML, CSS and classic `<script>` files, so it also opens straight from disk (`file://`). The WebAssembly module of the finite volume solver is already in `js/fvm-wasm.js`, as base64 text, so it loads from disk too.
+There is no backend, and the page needs no build step to run. It is static HTML, CSS and classic `<script>` files, so it also opens straight from disk (`file://`). The WebAssembly module with the CPU solvers is already in `js/kernel-wasm.js` and `js/kernel-wasm-simd.js`, as base64 text, so it loads from disk too. The page loads one of the two: the SIMD build where the browser has WebAssembly SIMD, the plain build elsewhere.
 
-To rebuild that module after changing the Rust source (needs Rust and its WebAssembly target):
+To rebuild the module after changing the Rust source (needs Rust and its WebAssembly target):
 
 ```sh
 rustup target add wasm32-unknown-unknown
-sh fvm/build.sh          # writes js/fvm-wasm.js
+sh core/build.sh         # writes js/kernel-wasm.js and js/kernel-wasm-simd.js
 ```
 
 To publish on GitHub Pages:
@@ -28,7 +30,7 @@ To publish on GitHub Pages:
 
 The `.nojekyll` file tells Pages to serve the files as they are.
 
-**Copy link** stores the whole case in the address: the scene, the solver method, every changed setting, the object list and a sketched domain with its edge conditions. A colleague who opens the link gets the same case. Adding `?backend=cpu` to the address forces the JavaScript LB solver.
+**Copy link** stores the whole case in the address: the scene, the solver method, every changed setting, the object list and a sketched domain with its edge conditions. A colleague who opens the link gets the same case. Adding `?backend=cpu` to the address forces the WebAssembly LB solver, and `?backend=js` the JavaScript one.
 
 ## Browser support
 
@@ -37,13 +39,13 @@ The `.nojekyll` file tells Pages to serve the files as they are.
 | Safari on iOS / iPadOS 26 and macOS Tahoe 26 | WebGPU |
 | Chrome and Edge 113+ on desktop, Chrome 121+ on Android | WebGPU |
 | Firefox 141+ on Windows | WebGPU |
-| Older iOS (18 and earlier), other browsers | JavaScript fallback on a coarser grid |
+| Older iOS (18 and earlier), other browsers | WebAssembly on one CPU core, on a coarser grid |
 
-The finite volume solver needs only WebAssembly, which every current browser has (Safari since iOS 11).
+The finite volume solver and the LB fallback need only WebAssembly, which every current browser has (Safari since iOS 11). WebAssembly SIMD, which the faster build uses, is in Safari since iOS 16.4, Chrome 91 and Firefox 89. If WebAssembly does not start at all, LB runs in plain JavaScript.
 
 Sources: [web.dev, WebGPU in all major browsers](https://web.dev/blog/webgpu-supported-major-browsers), [WebGPU implementation status](https://github.com/gpuweb/gpuweb/wiki/Implementation-Status).
 
-The badge at the top of the page shows which method, backend and grid are running, for example *FVM · WebAssembly · 240×96*.
+The badge at the top of the page shows which method, backend and grid are running, for example *FVM · WebAssembly SIMD · 240×96*. *page thread* after the backend means the background worker could not start and the solver steps on the page's own thread.
 
 ## Two methods, one case
 
@@ -52,7 +54,7 @@ Both methods solve the **same cases**: every scene, sketched domain, object and 
 | | Lattice Boltzmann | Finite volume |
 |---|---|---|
 | Equations | weakly compressible (Ma = U√3) | incompressible |
-| Runs on | WebGPU, or JavaScript | WebAssembly (one CPU core) |
+| Runs on | WebGPU, or WebAssembly (one CPU core) | WebAssembly (one CPU core) |
 | Time step | one lattice step | adaptive, CFL 0.4 (several lattice steps) |
 | Pressure | from density, with acoustic waves | Poisson solve each step, no waves |
 | Inlet flow rate | a few percent low (equilibrium inlet), much lower when the pressure rise is large | exact |
@@ -60,11 +62,17 @@ Both methods solve the **same cases**: every scene, sketched domain, object and 
 
 ### Solver interface and grid size per device
 
-All solvers share one interface (`js/solvers.js`): set the geometry and the parameters, reset, advance a frame, read the forces and the velocity samples. The page never asks which solver runs. A new one, for example FVM on WebGPU, is one more entry in the registry.
+Every solver is a class on one base class, `LBM.Solver` (`js/solver-base.js`): set the geometry and the parameters, reset, advance a frame, read the forces and the velocity samples, report its memory. The page never asks which solver runs.
+
+- **Methods and backends** are two small tables in `js/solvers.js`. `LBM.SOLVERS` describes a method (its backends in order of preference, its read-outs and warnings); `LBM.BACKENDS` describes where a solver runs (how to start it, how many cells fit). A new one, for example FVM on WebGPU, is one more class and one more entry.
+- **`WebGPUSolver`** (`js/lbm-webgpu.js`) steps and draws on the GPU.
+- **`KernelSolver`** (`js/solver-kernel.js`) drives the Rust library for both CPU methods. The library runs in a worker (`js/kernel-host.js`); the page sends it the case and how much lattice time to advance, and gets the fields back in a buffer that is handed over, not copied. Only one request is in flight, edits made meanwhile are merged into the next one, and frames from before a reset are dropped. If the worker cannot start, or stops, the same code runs on the page's thread instead, with a note.
+- **`CpuSolver`** (`js/lbm-cpu.js`) is LB in plain JavaScript, kept as the last resort.
+- **Drawing is separate from solving.** The CPU solvers hand their fields to `CanvasFieldRenderer` (`js/render-canvas.js`); nothing is drawn while the fields and the view are unchanged, for example while paused.
 
 With **Grid height** on **Auto (fit this device)**, the grid is sized for the device:
 
-1. Each backend reports how many cells fit: the GPU's real buffer limits (`maxStorageBufferBindingSize`), or a memory cap for JavaScript (2.5 M cells) and WebAssembly (1.2 M cells).
+1. Each backend reports how many cells fit: the GPU's real buffer limits (`maxStorageBufferBindingSize`), or a memory cap on the CPU (2.5 M cells for LB, 1.2 M cells for FVM).
 2. A short speed test (0.4 s) measures cell updates per second.
 3. The grid is the largest of 64, 96, 128, … 1024 cells across H on which the flow crosses the domain in about 12 s, within the memory limit.
 
@@ -277,7 +285,7 @@ $$\mathbf F = \sum_{\mathbf x_f}\sum_{i:\ \mathbf x_f - \mathbf c_i \in \text{ob
 
 ## Finite volume model
 
-`fvm/src/lib.rs` and `fvm/src/mg.rs` (Rust, compiled to WebAssembly). It works in the same units as the LB solver (cell size h = 1, the same U and ν = UL/Re), so the page reuses the renderer, the colour scales and the Cd, Cl and Cp formulas.
+`core/src/fvm.rs` and `core/src/mg.rs` (Rust, compiled to WebAssembly). It works in the same units as the LB solver (cell size h = 1, the same U and ν = UL/Re), so the page reuses the renderer, the colour scales and the Cd, Cl and Cp formulas.
 
 ### Grid and time stepping
 
@@ -356,7 +364,7 @@ GPU and CPU solvers agree to about 4·10⁻⁵ U in velocity and 6·10⁻⁶ in 
 - **Stair-stepped walls.** A cell is solid when its centre is inside the shape. Curved and thin surfaces are resolved only to a cell, and an object needs at least about 20 cells across its length for useful forces. The page warns below 12.
 - **Blockage.** The domain is 2.5 H long, and objects sit close to its edges. Free-slip sides reduce the effect but don't remove it.
 - **Inlet flow rate (LB).** It is a few percent low when the pressure rise across the domain is moderate, and much lower in strongly throttled channels (see Boundary conditions and the FVM comparison). The finite volume inlet is exact.
-- **Finite volume speed.** FVM runs on one CPU core in WebAssembly. Each step costs more than an LB step but covers several lattice time units, so at the same grid it took about 1.6 times as long as the JavaScript LB solver for the same flow time (cylinder at 240×96: 12.8 s against 8.1 s for t·U/D = 30, in Node), and much longer than LB on a GPU. The Auto grid takes that into account.
+- **Speed on the CPU.** Both CPU solvers use one core. In Node on a cloud server core (cylinder scene, 500×200 = 100,000 cells), one domain crossing took about 4 s with LB in WebAssembly SIMD (0.7 ms per step; 14 s without SIMD; 32 s with the JavaScript solver) and about 27 s with FVM (7 ms per step of about 1.6 lattice time units). Memory was 14 MB for LB and 23 MB for FVM. A phone core is slower than that, and no phone was timed. `tools/baseline/` has the numbers before and after the move to one Rust library.
 - **Sketched domains.**
   - No-slip walls on slanted or curved edges are staircases of cells, with the same accuracy as the curved objects. Free-slip is not offered on sketched edges, because specular reflection only works on grid-aligned walls.
   - A fixed-velocity inlet on a slanted or curved edge is a staircase too. The velocity points along the edge's normal, but the cells sit on steps, so expect some noise in vorticity right at such an inlet. Grid-aligned inlets are clean.
@@ -378,15 +386,22 @@ pocket-flow-icon.svg, pocket-flow-32.png, icon-180/192/512.png   the app icon (s
 js/config.js          every constant, parameter, scene, object, field and colour map (incl. ParaView's Rainbow Uniform)
 js/sketch.js          stroke recognition, joining open pieces, grid snapping, arcs from points, sketched domains, their outlines and link format
 js/geometry.js        shapes, scene walls, edge conditions, sketched domains, sponge → mask and aux arrays (shared by all solvers)
-js/lbm-webgpu.js      LB on WebGPU: step, force, vector-sampling and render shaders (WGSL)
-js/lbm-cpu.js         LB in JavaScript, and the CPU renderer
-js/lbm-fvm.js         FVM wrapper: loads the WebAssembly module, passes the case, reads the fields back
-js/fvm-wasm.js        the compiled finite volume module (base64), made by fvm/build.sh
-js/solvers.js         solver registry, common interface, device limits, speed test and Auto grid
+js/solver-base.js     the Solver base class: the contract every solver follows
+js/render-canvas.js   CanvasFieldRenderer: draws the CPU solvers' fields (contours, bands, lines) on a 2D canvas
+js/lbm-webgpu.js      WebGPUSolver: LB on WebGPU, with step, force, vector-sampling and render shaders (WGSL)
+js/kernel-host.js     runs the WebAssembly library, in a worker or on the page thread
+js/solver-kernel.js   KernelSolver: loads the library, talks to the worker, falls back to the page thread
+js/kernel-wasm.js, js/kernel-wasm-simd.js   the compiled library (base64), plain and SIMD builds, made by core/build.sh
+js/lbm-cpu.js         CpuSolver: LB in plain JavaScript, the last resort
+js/solvers.js         methods and backends, device limits, speed test and Auto grid
 js/app.js             controls, sketch steps and tools, undo, objects panel and dragging, URL hash, main loop, Cd/Cl/St, overlay
-fvm/src/lib.rs        finite volume solver (Rust): MAC grid, projection, AB2, van Leer, boundary conditions, forces
-fvm/src/mg.rs         aggregation multigrid preconditioner for the pressure solve
-fvm/build.sh          builds the module and writes js/fvm-wasm.js
+core/src/lib.rs       the library's interface to the page: one case, one field buffer, either method
+core/src/lbm.rs       lattice Boltzmann kernel (Rust): D2Q9 BGK, Smagorinsky, sponge, boundary cells, forces
+core/src/fvm.rs       finite volume kernel (Rust): MAC grid, projection, AB2, van Leer, boundary conditions, forces
+core/src/mg.rs        aggregation multigrid preconditioner for the pressure solve
+core/build.sh         builds both WebAssembly builds and writes the two js/kernel-wasm files
+tools/bench.js        solver benchmark and regression numbers in Node; tools/baseline/ holds the results before and after
+tools/smoke.js        loads the page in jsdom (needs `npm install jsdom`) and drives it with and without a worker
 .nojekyll             serve the files as they are on GitHub Pages
 ```
 
@@ -402,9 +417,11 @@ fvm/build.sh          builds the module and writes js/fvm-wasm.js
 - The sketch tools in jsdom with simulated pointer events: four rough strokes with gaps, overshoot and reversed directions joined into a rectangle domain, two half circles joined into a circle, four snapped lines from Points joined into the full frame, circle and elliptic arcs, a channel with an elliptic bump solved with both methods, and the link round trip of 64-point shapes.
 - Sketched domains in the CPU solver: a full-frame rectangle, a converging-diverging nozzle, a tilted quadrilateral with a polygon object and a bent wall inside, and a circular domain, all stable, with the flow rate constant along the channel.
 - The validation runs above.
+- The CPU solvers after the move to one Rust library, in Node: both kernels step by step against the solvers they replace on all ten scenes (velocities within 5·10⁻⁵ U for LB and 6·10⁻⁹ U for FVM at a tight pressure tolerance), and `tools/bench.js` for forces, flow rate, speed and memory (`tools/baseline/`).
+- The page with the worker, in jsdom with a Node worker thread standing in for the browser's (`tools/smoke.js`): start-up with a worker, without one, with one that never answers and with one that dies mid-run, and with WebAssembly switched off; in each, grid changes, vectors, a burst of edits, reset, forces, the method switch and the JavaScript backend.
 
 **Not done:**
 
 - No run on a real iPhone or any real GPU, so speed on a phone, Safari's WebGPU behaviour and the Auto grid sizes a phone picks are untested.
-- No real browser engine (Chrome or Safari) rendered the page, so the touch layout, drawing and dragging have not been tried by hand. How well real finger strokes are recognised is only tested with synthetic noise.
+- No real browser engine (Chrome or Safari) rendered the page, so the touch layout, drawing and dragging have not been tried by hand, and neither has the background worker in a real browser (including when the page is opened from `file://`, where some browsers refuse workers and the page-thread fallback takes over). How well real finger strokes are recognised is only tested with synthetic noise.
 - On lavapipe, a software GPU on the CPU, the GPU path ran at about 50 million cell updates per second. A real phone GPU is likely faster, but that is untested.

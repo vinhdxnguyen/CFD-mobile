@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#000000">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
-  <meta name="description" content="Interactive 2D flow solver that runs in the browser, with lattice Boltzmann (WebGPU or JavaScript) and finite volume (WebAssembly) methods: sketch a domain and objects, set boundary conditions, and see contours and velocity vectors.">
+  <meta name="description" content="Interactive 2D flow solver that runs in the browser, with lattice Boltzmann (WebGPU or WebAssembly) and finite volume (WebAssembly) methods: sketch a domain and objects, set boundary conditions, and see contours and velocity vectors.">
   <title>Pocket Flow 2D · LB and FVM</title>
   <link rel="icon" href="pocket-flow-icon.svg?v=2" type="image/svg+xml">
   <link rel="icon" href="pocket-flow-32.png?v=2" sizes="32x32" type="image/png">
@@ -106,10 +106,12 @@
   <script src="js/config.js"></script>
   <script src="js/sketch.js"></script>
   <script src="js/geometry.js"></script>
-  <script src="js/lbm-cpu.js"></script>
+  <script src="js/solver-base.js"></script>
+  <script src="js/render-canvas.js"></script>
   <script src="js/lbm-webgpu.js"></script>
-  <script src="js/fvm-wasm.js"></script>
-  <script src="js/lbm-fvm.js"></script>
+  <script src="js/kernel-host.js"></script>
+  <script src="js/solver-kernel.js"></script>
+  <script src="js/lbm-cpu.js"></script>
   <script src="js/solvers.js"></script>
   <script src="js/app.js"></script>
 </body>

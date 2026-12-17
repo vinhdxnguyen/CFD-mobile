@@ -198,7 +198,6 @@
     return s;
   }
 
-  function WebGPUSolver() {}
 
   /* The adapter and its real limits (the device defaults cap storage buffers at 128 MiB).
    * The largest buffer holds 9 populations per cell (36 bytes). */
@@ -215,236 +214,242 @@
     }
     return adapterPromise;
   }
-  WebGPUSolver.probe = async function () {
-    var a = await getAdapter(), lim = a.limits;
-    var maxBuf = Math.min(lim.maxStorageBufferBindingSize, lim.maxBufferSize);
-    return { maxBuffer: maxBuf, maxCells: Math.floor(maxBuf / 36) };
-  };
+  class WebGPUSolver extends L.Solver {
+    constructor(nx, ny) { super('lb', 'webgpu', nx, ny); }
 
-  WebGPUSolver.create = async function (canvas, nx, ny) {
-    var adapter = await getAdapter(), lim = adapter.limits;
-    adapterPromise = null; // an adapter gives one device; the next solver asks for a fresh one
-    var need = 36 * nx * ny;
-    if (need > Math.min(lim.maxStorageBufferBindingSize, lim.maxBufferSize)) throw new Error('the grid needs more GPU memory than this device allows');
-    var device = await adapter.requestDevice({
-      requiredLimits: { maxStorageBufferBindingSize: lim.maxStorageBufferBindingSize, maxBufferSize: lim.maxBufferSize },
-    });
-    var s = new WebGPUSolver();
-    device.pushErrorScope('validation');
-    s._init(device, canvas, nx, ny);
-    var err = await device.popErrorScope();
-    if (err) { device.destroy(); throw new Error('WebGPU setup failed: ' + err.message); }
-    return s;
-  };
+    static async probe() {
+      var a = await getAdapter(), lim = a.limits;
+      var maxBuf = Math.min(lim.maxStorageBufferBindingSize, lim.maxBufferSize);
+      return { maxBuffer: maxBuf, maxCells: Math.floor(maxBuf / 36) };
+    }
 
-  WebGPUSolver.prototype._init = function (device, canvas, nx, ny) {
-    var B = GPUBufferUsage, self = this;
-    this.backend = 'webgpu'; this.method = 'lb';
-    this.device = device; this.nx = nx; this.ny = ny; this.N = nx * ny;
-    this.lost = null;
-    device.lost.then(function (info) { self.lost = info || { message: 'device lost' }; });
+    static async create(canvas, nx, ny) {
+      var adapter = await getAdapter(), lim = adapter.limits;
+      adapterPromise = null; // an adapter gives one device; the next solver asks for a fresh one
+      var need = 36 * nx * ny;
+      if (need > Math.min(lim.maxStorageBufferBindingSize, lim.maxBufferSize)) throw new Error('the grid needs more GPU memory than this device allows');
+      var device = await adapter.requestDevice({
+        requiredLimits: { maxStorageBufferBindingSize: lim.maxStorageBufferBindingSize, maxBufferSize: lim.maxBufferSize },
+      });
+      var s = new WebGPUSolver(nx, ny);
+      device.pushErrorScope('validation');
+      s._init(device, canvas, nx, ny);
+      var err = await device.popErrorScope();
+      if (err) { device.destroy(); throw new Error('WebGPU setup failed: ' + err.message); }
+      return s;
+    }
 
-    this.canvas = canvas; this.k = 2;
-    canvas.width = nx * this.k; canvas.height = ny * this.k;
-    this.ctx = canvas.getContext('webgpu');
-    this.format = navigator.gpu.getPreferredCanvasFormat();
-    this.ctx.configure({ device: device, format: this.format, alphaMode: 'opaque' });
+    _init(device, canvas, nx, ny) {
+      var B = GPUBufferUsage, self = this;
+      this.device = device;
+      device.lost.then(function (info) { self.lost = info || { message: 'device lost' }; });
 
-    var N = this.N;
-    this.params = device.createBuffer({ size: 64, usage: B.UNIFORM | B.COPY_DST });
-    this.rparams = device.createBuffer({ size: 48, usage: B.UNIFORM | B.COPY_DST });
-    this.sparams = device.createBuffer({ size: 32, usage: B.UNIFORM | B.COPY_DST });
-    this.fbuf = [0, 1].map(function () { return device.createBuffer({ size: 36 * N, usage: B.STORAGE | B.COPY_DST | B.COPY_SRC }); });
-    this.maskBuf = device.createBuffer({ size: 4 * N, usage: B.STORAGE | B.COPY_DST });
-    this.auxBuf = device.createBuffer({ size: 12 * N, usage: B.STORAGE | B.COPY_DST });
-    this.macBuf = device.createBuffer({ size: 12 * N, usage: B.STORAGE | B.COPY_DST | B.COPY_SRC });
-    this.accBuf = device.createBuffer({ size: 16, usage: B.STORAGE | B.COPY_DST | B.COPY_SRC });
-    this.sampBuf = device.createBuffer({ size: 8 * M.maxSamples, usage: B.STORAGE | B.COPY_SRC });
-    this.staging = device.createBuffer({ size: 32 + 8 * M.maxSamples, usage: B.MAP_READ | B.COPY_DST });
-    this.wallBuf = null; this.wallCap = 0; this.nWall = 0;
-    this.zeros = new Float32Array(4);
-    this.grid = null; this.samples = null; this.sampleVersion = 0;
+      this.canvas = canvas; this.k = 2;
+      canvas.width = nx * this.k; canvas.height = ny * this.k;
+      this.ctx = canvas.getContext('webgpu');
+      this.format = navigator.gpu.getPreferredCanvasFormat();
+      this.ctx.configure({ device: device, format: this.format, alphaMode: 'opaque' });
 
-    var mk = function (code) { return device.createShaderModule({ code: code }); };
-    this.stepPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mk(stepWGSL()), entryPoint: 'main' } });
-    this.forcePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mk(forceWGSL()), entryPoint: 'main' } });
-    this.samplePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mk(sampleWGSL()), entryPoint: 'main' } });
-    var rmod = mk(renderWGSL());
-    this.renderPipe = device.createRenderPipeline({
-      layout: 'auto',
-      vertex: { module: rmod, entryPoint: 'vs' },
-      fragment: { module: rmod, entryPoint: 'fs', targets: [{ format: this.format }] },
-      primitive: { topology: 'triangle-list' },
-    });
+      var N = this.N;
+      this.params = device.createBuffer({ size: 64, usage: B.UNIFORM | B.COPY_DST });
+      this.rparams = device.createBuffer({ size: 48, usage: B.UNIFORM | B.COPY_DST });
+      this.sparams = device.createBuffer({ size: 32, usage: B.UNIFORM | B.COPY_DST });
+      this.fbuf = [0, 1].map(function () { return device.createBuffer({ size: 36 * N, usage: B.STORAGE | B.COPY_DST | B.COPY_SRC }); });
+      this.maskBuf = device.createBuffer({ size: 4 * N, usage: B.STORAGE | B.COPY_DST });
+      this.auxBuf = device.createBuffer({ size: 12 * N, usage: B.STORAGE | B.COPY_DST });
+      this.macBuf = device.createBuffer({ size: 12 * N, usage: B.STORAGE | B.COPY_DST | B.COPY_SRC });
+      this.accBuf = device.createBuffer({ size: 16, usage: B.STORAGE | B.COPY_DST | B.COPY_SRC });
+      this.sampBuf = device.createBuffer({ size: 8 * M.maxSamples, usage: B.STORAGE | B.COPY_SRC });
+      this.staging = device.createBuffer({ size: 32 + 8 * M.maxSamples, usage: B.MAP_READ | B.COPY_DST });
+      this.wallBuf = null; this.wallCap = 0; this.nWall = 0;
+      this.zeros = new Float32Array(4);
 
-    var fb = this.fbuf;
-    this.stepBG = [0, 1].map(function (k) {
-      return device.createBindGroup({
-        layout: self.stepPipe.getBindGroupLayout(0),
+      var mk = function (code) { return device.createShaderModule({ code: code }); };
+      this.stepPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mk(stepWGSL()), entryPoint: 'main' } });
+      this.forcePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mk(forceWGSL()), entryPoint: 'main' } });
+      this.samplePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mk(sampleWGSL()), entryPoint: 'main' } });
+      var rmod = mk(renderWGSL());
+      this.renderPipe = device.createRenderPipeline({
+        layout: 'auto',
+        vertex: { module: rmod, entryPoint: 'vs' },
+        fragment: { module: rmod, entryPoint: 'fs', targets: [{ format: this.format }] },
+        primitive: { topology: 'triangle-list' },
+      });
+
+      var fb = this.fbuf;
+      this.stepBG = [0, 1].map(function (k) {
+        return device.createBindGroup({
+          layout: self.stepPipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: self.params } },
+            { binding: 1, resource: { buffer: fb[k] } },
+            { binding: 2, resource: { buffer: fb[1 - k] } },
+            { binding: 3, resource: { buffer: self.maskBuf } },
+            { binding: 4, resource: { buffer: self.macBuf } },
+            { binding: 5, resource: { buffer: self.auxBuf } },
+          ],
+        });
+      });
+      this.renderBG = device.createBindGroup({
+        layout: this.renderPipe.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: self.params } },
-          { binding: 1, resource: { buffer: fb[k] } },
-          { binding: 2, resource: { buffer: fb[1 - k] } },
-          { binding: 3, resource: { buffer: self.maskBuf } },
-          { binding: 4, resource: { buffer: self.macBuf } },
-          { binding: 5, resource: { buffer: self.auxBuf } },
+          { binding: 0, resource: { buffer: this.rparams } },
+          { binding: 1, resource: { buffer: this.macBuf } },
+          { binding: 2, resource: { buffer: this.maskBuf } },
         ],
       });
-    });
-    this.renderBG = device.createBindGroup({
-      layout: this.renderPipe.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.rparams } },
-        { binding: 1, resource: { buffer: this.macBuf } },
-        { binding: 2, resource: { buffer: this.maskBuf } },
-      ],
-    });
-    this.sampleBG = device.createBindGroup({
-      layout: this.samplePipe.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.sparams } },
-        { binding: 1, resource: { buffer: this.macBuf } },
-        { binding: 2, resource: { buffer: this.maskBuf } },
-        { binding: 3, resource: { buffer: this.sampBuf } },
-      ],
-    });
-    this.cur = 0; this.frames = 0; this.inFlight = 0;
-    this.readPending = false; this.lastRead = null;
-    this.probe = 0;
-    this.paramData = new ArrayBuffer(64);
-    this.rpData = new ArrayBuffer(48);
-  };
-
-  WebGPUSolver.prototype._forceBindGroups = function () {
-    var self = this, dev = this.device;
-    this.forceBG = [0, 1].map(function (k) {
-      return dev.createBindGroup({
-        layout: self.forcePipe.getBindGroupLayout(0),
+      this.sampleBG = device.createBindGroup({
+        layout: this.samplePipe.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: self.params } },
-          { binding: 1, resource: { buffer: self.fbuf[k] } },
-          { binding: 3, resource: { buffer: self.maskBuf } },
-          { binding: 6, resource: { buffer: self.wallBuf } },
-          { binding: 7, resource: { buffer: self.accBuf } },
+          { binding: 0, resource: { buffer: this.sparams } },
+          { binding: 1, resource: { buffer: this.macBuf } },
+          { binding: 2, resource: { buffer: this.maskBuf } },
+          { binding: 3, resource: { buffer: this.sampBuf } },
         ],
       });
-    });
-  };
-
-  WebGPUSolver.prototype.setGeometry = function (geo) {
-    var dev = this.device;
-    dev.queue.writeBuffer(this.maskBuf, 0, geo.mask);
-    dev.queue.writeBuffer(this.auxBuf, 0, geo.aux);
-    var n = geo.wallCells.length;
-    if (!this.wallBuf || n > this.wallCap) {
-      if (this.wallBuf) this.wallBuf.destroy();
-      this.wallCap = Math.max(64, n);
-      this.wallBuf = dev.createBuffer({ size: 4 * this.wallCap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      this._forceBindGroups();
+      this.cur = 0; this.frames = 0; this.inFlight = 0;
+      this.readPending = false; this.lastRead = null;
+      this.probe = 0;
+      this.paramData = new ArrayBuffer(64);
+      this.rpData = new ArrayBuffer(48);
     }
-    if (n) dev.queue.writeBuffer(this.wallBuf, 0, geo.wallCells);
-    this.nWall = n;
-    this.probe = geo.probe;
-    dev.queue.writeBuffer(this.accBuf, 0, this.zeros);
-    if (this.sp) this.setParams(this.sp);
-  };
 
-  WebGPUSolver.prototype.setParams = function (sp) {
-    this.sp = sp;
-    var w = new Uint32Array(this.paramData), f = new Float32Array(this.paramData);
-    w[0] = this.nx; w[1] = this.ny; w[2] = sp.modes[0]; w[3] = sp.modes[1];
-    w[4] = sp.modes[2]; w[5] = sp.modes[3]; w[6] = this.nWall; w[7] = 0;
-    f[8] = sp.uIn * sp.drive; f[9] = sp.pScale * sp.drive; f[10] = sp.tau0; f[11] = sp.cs2;
-    f[12] = sp.spongeTau; f[13] = 0; f[14] = 0; f[15] = 0;
-    this.device.queue.writeBuffer(this.params, 0, this.paramData);
-  };
-
-  WebGPUSolver.prototype.setSampling = function (grid) {
-    this.grid = grid;
-    this.samples = grid ? new Float32Array(2 * grid.n) : null;
-    this.sampleVersion++;
-    if (grid) this.device.queue.writeBuffer(this.sparams, 0, new Uint32Array([this.nx, this.ny, grid.stride, grid.nsx, grid.n, grid.offx, grid.offy, 0]));
-  };
-
-  WebGPUSolver.prototype.reset = function (f0) {
-    var q = this.device.queue;
-    q.writeBuffer(this.fbuf[0], 0, f0);
-    q.writeBuffer(this.macBuf, 0, L.macroFromPopulations(f0, this.N));
-    q.writeBuffer(this.accBuf, 0, this.zeros);
-    this.cur = 0; this.lastRead = null;
-  };
-
-  /* Queue up to `steps` time steps and one redraw. Returns the steps queued
-   * (0 when the GPU is still busy with earlier frames). */
-  WebGPUSolver.prototype.frame = function (steps, view) {
-    if (this.lost) return 0;
-    var dev = this.device, self = this;
-    if (this.inFlight >= M.gpuMaxInFlight) steps = 0;
-    var read = !this.readPending && this.frames++ % M.gpuReadEvery === 0;
-    var grid = read ? this.grid : null;
-    var enc = dev.createCommandEncoder();
-    if (steps > 0 || grid) {
-      var pass = enc.beginComputePass();
-      var gx = Math.ceil(this.nx / M.workgroup), gy = Math.ceil(this.ny / M.workgroup);
-      for (var k = 0; k < steps; k++) {
-        if (this.nWall > 0) { pass.setPipeline(this.forcePipe); pass.setBindGroup(0, this.forceBG[this.cur]); pass.dispatchWorkgroups(1); }
-        pass.setPipeline(this.stepPipe); pass.setBindGroup(0, this.stepBG[this.cur]); pass.dispatchWorkgroups(gx, gy);
-        this.cur = 1 - this.cur;
-      }
-      if (grid) { pass.setPipeline(this.samplePipe); pass.setBindGroup(0, this.sampleBG); pass.dispatchWorkgroups(Math.ceil(grid.n / 64)); }
-      pass.end();
-    }
-    if (view) {
-      var ru = new Uint32Array(this.rpData), rf = new Float32Array(this.rpData);
-      ru[0] = this.nx; ru[1] = this.ny; ru[2] = view.field; ru[3] = view.cmap;
-      if (view.scale && view.scale !== this.k) { // pixels per cell follow the displayed size (app.js renderScale)
-        this.k = view.scale; this.canvas.width = this.nx * this.k; this.canvas.height = this.ny * this.k;
-      }
-      ru[4] = view.style; ru[5] = view.levels; ru[6] = this.k; ru[7] = 0;
-      rf[8] = view.uRef; rf[9] = view.lRef; rf[10] = view.range; rf[11] = 0;
-      dev.queue.writeBuffer(this.rparams, 0, this.rpData);
-      var rp = enc.beginRenderPass({
-        colorAttachments: [{ view: this.ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+    _forceBindGroups() {
+      var self = this, dev = this.device;
+      this.forceBG = [0, 1].map(function (k) {
+        return dev.createBindGroup({
+          layout: self.forcePipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: self.params } },
+            { binding: 1, resource: { buffer: self.fbuf[k] } },
+            { binding: 3, resource: { buffer: self.maskBuf } },
+            { binding: 6, resource: { buffer: self.wallBuf } },
+            { binding: 7, resource: { buffer: self.accBuf } },
+          ],
+        });
       });
-      rp.setPipeline(this.renderPipe); rp.setBindGroup(0, this.renderBG); rp.draw(3); rp.end();
     }
-    if (read) {
-      enc.copyBufferToBuffer(this.accBuf, 0, this.staging, 0, 16);
-      enc.copyBufferToBuffer(this.macBuf, 4 * this.probe, this.staging, 16, 4);
-      if (grid) enc.copyBufferToBuffer(this.sampBuf, 0, this.staging, 32, 8 * grid.n);
-    }
-    dev.queue.submit([enc.finish()]);
-    this.inFlight++;
-    dev.queue.onSubmittedWorkDone().then(function () { self.inFlight--; });
-    if (read) {
+
+    setGeometry(geo) {
+      var dev = this.device;
+      this.geo = geo;
+      dev.queue.writeBuffer(this.maskBuf, 0, geo.mask);
+      dev.queue.writeBuffer(this.auxBuf, 0, geo.aux);
+      var n = geo.wallCells.length;
+      if (!this.wallBuf || n > this.wallCap) {
+        if (this.wallBuf) this.wallBuf.destroy();
+        this.wallCap = Math.max(64, n);
+        this.wallBuf = dev.createBuffer({ size: 4 * this.wallCap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        this._forceBindGroups();
+      }
+      if (n) dev.queue.writeBuffer(this.wallBuf, 0, geo.wallCells);
+      this.nWall = n;
+      this.probe = geo.probe;
       dev.queue.writeBuffer(this.accBuf, 0, this.zeros);
-      this.readPending = true;
-      var bytes = 32 + (grid ? 8 * grid.n : 0);
-      this.staging.mapAsync(GPUMapMode.READ, 0, bytes).then(function () {
-        var a = new Float32Array(self.staging.getMappedRange(0, bytes).slice(0));
-        self.staging.unmap();
-        self.readPending = false;
-        self.lastRead = { sfx: a[0], sfy: a[1], n: a[2], rho: a[4] };
-        if (grid && grid === self.grid) { self.samples.set(a.subarray(8, 8 + 2 * grid.n)); self.sampleVersion++; }
-      }, function () { self.readPending = false; });
+      if (this.sp) this.setParams(this.sp);
     }
-    return steps;
-  };
 
-  /* Average force per step over the last read-back interval (null if none yet). */
-  WebGPUSolver.prototype.pollForces = function () {
-    var r = this.lastRead;
-    if (!r) return null;
-    this.lastRead = null;
-    return { fx: r.n ? r.sfx / r.n : 0, fy: r.n ? r.sfy / r.n : 0, n: r.n, rho: r.rho };
-  };
+    setParams(sp) {
+      this.sp = sp;
+      var w = new Uint32Array(this.paramData), f = new Float32Array(this.paramData);
+      w[0] = this.nx; w[1] = this.ny; w[2] = sp.modes[0]; w[3] = sp.modes[1];
+      w[4] = sp.modes[2]; w[5] = sp.modes[3]; w[6] = this.nWall; w[7] = 0;
+      f[8] = sp.uIn * sp.drive; f[9] = sp.pScale * sp.drive; f[10] = sp.tau0; f[11] = sp.cs2;
+      f[12] = sp.spongeTau; f[13] = 0; f[14] = 0; f[15] = 0;
+      this.device.queue.writeBuffer(this.params, 0, this.paramData);
+    }
 
-  WebGPUSolver.prototype.destroy = function () {
-    if (this.ctx.unconfigure) this.ctx.unconfigure();
-    this.device.destroy();
-  };
+    setSampling(grid) {
+      super.setSampling(grid);
+      if (grid) this.device.queue.writeBuffer(this.sparams, 0, new Uint32Array([this.nx, this.ny, grid.stride, grid.nsx, grid.n, grid.offx, grid.offy, 0]));
+    }
+
+    reset() {
+      var q = this.device.queue, f0 = L.initialPopulations(this.geo, this.sp);
+      q.writeBuffer(this.fbuf[0], 0, f0);
+      q.writeBuffer(this.macBuf, 0, L.macroFromPopulations(f0, this.N));
+      q.writeBuffer(this.accBuf, 0, this.zeros);
+      this.cur = 0; this.lastRead = null;
+    }
+
+    /* Queue up to `steps` time steps (one lattice time unit each) and one redraw.
+     * Returns the steps queued (0 when the GPU is still busy with earlier frames). */
+    frame(steps, view) {
+      this.lastSteps = this.lastElapsed = 0;
+      if (this.lost) return 0;
+      var dev = this.device, self = this;
+      if (this.inFlight >= M.gpuMaxInFlight) steps = 0;
+      var read = !this.readPending && this.frames++ % M.gpuReadEvery === 0;
+      var grid = read ? this.grid : null;
+      var enc = dev.createCommandEncoder();
+      if (steps > 0 || grid) {
+        var pass = enc.beginComputePass();
+        var gx = Math.ceil(this.nx / M.workgroup), gy = Math.ceil(this.ny / M.workgroup);
+        for (var k = 0; k < steps; k++) {
+          if (this.nWall > 0) { pass.setPipeline(this.forcePipe); pass.setBindGroup(0, this.forceBG[this.cur]); pass.dispatchWorkgroups(1); }
+          pass.setPipeline(this.stepPipe); pass.setBindGroup(0, this.stepBG[this.cur]); pass.dispatchWorkgroups(gx, gy);
+          this.cur = 1 - this.cur;
+        }
+        if (grid) { pass.setPipeline(this.samplePipe); pass.setBindGroup(0, this.sampleBG); pass.dispatchWorkgroups(Math.ceil(grid.n / 64)); }
+        pass.end();
+      }
+      if (view) {
+        var ru = new Uint32Array(this.rpData), rf = new Float32Array(this.rpData);
+        ru[0] = this.nx; ru[1] = this.ny; ru[2] = view.field; ru[3] = view.cmap;
+        if (view.scale && view.scale !== this.k) { // pixels per cell follow the displayed size (app.js renderScale)
+          this.k = view.scale; this.canvas.width = this.nx * this.k; this.canvas.height = this.ny * this.k;
+        }
+        ru[4] = view.style; ru[5] = view.levels; ru[6] = this.k; ru[7] = 0;
+        rf[8] = view.uRef; rf[9] = view.lRef; rf[10] = view.range; rf[11] = 0;
+        dev.queue.writeBuffer(this.rparams, 0, this.rpData);
+        var rp = enc.beginRenderPass({
+          colorAttachments: [{ view: this.ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+        });
+        rp.setPipeline(this.renderPipe); rp.setBindGroup(0, this.renderBG); rp.draw(3); rp.end();
+      }
+      if (read) {
+        enc.copyBufferToBuffer(this.accBuf, 0, this.staging, 0, 16);
+        enc.copyBufferToBuffer(this.macBuf, 4 * this.probe, this.staging, 16, 4);
+        if (grid) enc.copyBufferToBuffer(this.sampBuf, 0, this.staging, 32, 8 * grid.n);
+      }
+      dev.queue.submit([enc.finish()]);
+      this.inFlight++;
+      dev.queue.onSubmittedWorkDone().then(function () { self.inFlight--; });
+      if (read) {
+        dev.queue.writeBuffer(this.accBuf, 0, this.zeros);
+        this.readPending = true;
+        var bytes = 32 + (grid ? 8 * grid.n : 0);
+        this.staging.mapAsync(GPUMapMode.READ, 0, bytes).then(function () {
+          var a = new Float32Array(self.staging.getMappedRange(0, bytes).slice(0));
+          self.staging.unmap();
+          self.readPending = false;
+          self.lastRead = { sfx: a[0], sfy: a[1], n: a[2], rho: a[4] };
+          if (grid && grid === self.grid) { self.samples.set(a.subarray(8, 8 + 2 * grid.n)); self.sampleVersion++; }
+        }, function () { self.readPending = false; });
+      }
+      this.lastSteps = this.lastElapsed = steps;
+      return steps;
+    }
+
+    /* Average force per step over the last read-back interval (null if none yet). */
+    pollForces() {
+      var r = this.lastRead;
+      if (!r) return null;
+      this.lastRead = null;
+      return { fx: r.n ? r.sfx / r.n : 0, fy: r.n ? r.sfy / r.n : 0, n: r.n, rho: r.rho };
+    }
+
+    destroy() {
+      if (this.ctx.unconfigure) this.ctx.unconfigure();
+      this.device.destroy();
+    }
+
+    sync() { return this.device.queue.onSubmittedWorkDone(); }
+
+    /* GPU buffers: two population sets (36 B per cell each), mask, aux and the cell fields. */
+    memoryBytes() { return 100 * this.N; }
+  }
 
   WebGPUSolver.shaders = { step: stepWGSL, force: forceWGSL, sample: sampleWGSL, render: renderWGSL };
   L.WebGPUSolver = WebGPUSolver;
-  WebGPUSolver.prototype.sync = function () { return this.device.queue.onSubmittedWorkDone(); };
 })(window.LBM);

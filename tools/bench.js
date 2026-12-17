@@ -31,11 +31,10 @@ const CASES = [
 ];
 
 function loadPage(files) {
-  const sandbox = { console, performance, atob: (s) => Buffer.from(s, 'base64').toString('binary'), WebAssembly, Promise, setTimeout, Math, Date };
-  sandbox.window = sandbox; sandbox.self = sandbox;
-  vm.createContext(sandbox);
-  files.forEach((f) => vm.runInContext(fs.readFileSync(path.join(root, f), 'utf8'), sandbox, { filename: f }));
-  return sandbox.LBM;
+  // Loaded into Node's own global scope, as classic scripts are in a page: a separate vm context makes plain JavaScript loops several times slower than a browser runs them.
+  globalThis.window = globalThis; globalThis.self = globalThis;
+  files.forEach((f) => vm.runInThisContext(fs.readFileSync(path.join(root, f), 'utf8'), { filename: f }));
+  return globalThis.LBM;
 }
 
 /* Adapters: make(L, method, nx, ny) -> { setCase(geo, sp), setDrive(sp), reset(), advance(amount) -> {steps, time}, forces(), mac(), bytes(), stats() } */
@@ -63,7 +62,7 @@ const ADAPTERS = {
     },
   },
   new: {
-    files: null, // filled in by tools/bench-new.js once the refactor lands
+    files: null, // filled in by tools/bench-new.js
   },
 };
 if (impl === 'new') Object.assign(ADAPTERS.new, require('./bench-new.js'));
@@ -84,7 +83,7 @@ async function runCase(L, A, c) {
   const s = await A.make(L, c.method, nx, ny);
   sp.drive = L.rampFactor(0);
   s.setCase(geo, sp); s.reset();
-  const amount = L.BACKEND_DEFAULTS[c.method === 'fvm' ? 'wasm' : 'cpu'].spf;
+  const amount = c.method === 'fvm' ? 40 : 10; // lattice time units per frame, as the page asked for before the refactor
   let tStar = 0, steps = 0, time = 0, ms = 0, itSum = 0, frames = 0;
   let fx = 0, fy = 0, fn = 0;
   const q = 0.5 * sp.uIn * sp.uIn * geo.Lcells;
