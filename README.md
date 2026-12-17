@@ -11,7 +11,17 @@ Pick the method under **Scene → Solver method**. You sketch the flow domain an
 
 It is meant for trends: what happens to the wake when Re doubles, how a tube bank redistributes the flow, what an outlet condition does. It is not meant for design numbers.
 
-## Running and deploying
+## Open the app
+
+`https://vinhdxnguyen.github.io/CFD-mobile/`
+
+That link runs the app in any phone or computer browser. This repository page shows only the files, not the running app.
+
+Anyone who has the link can open the app. The simulation runs in each person's own browser and nothing is uploaded, so nobody sees anyone else's case unless it is sent with **Copy link**.
+
+**Copy link** stores the whole case in the address: the scene, the solver method, every changed setting, the object list and a sketched domain with its edge conditions. A colleague who opens the link gets the same case. Adding `?backend=cpu` to the address forces the WebAssembly LB solver, and `?backend=js` the JavaScript one.
+
+## Build it from source
 
 There is no backend, and the page needs no build step to run. It is static HTML, CSS and classic `<script>` files, so it also opens straight from disk (`file://`). The WebAssembly module with the CPU solvers is already in `js/kernel-wasm.js` and `js/kernel-wasm-simd.js`, as base64 text, so it loads from disk too. The page loads one of the two: the SIMD build where the browser has WebAssembly SIMD, the plain build elsewhere.
 
@@ -21,16 +31,6 @@ To rebuild the module after changing the Rust source (needs Rust and its WebAsse
 rustup target add wasm32-unknown-unknown
 sh core/build.sh         # writes js/kernel-wasm.js and js/kernel-wasm-simd.js
 ```
-
-To publish on GitHub Pages:
-
-1. Push this folder as the root of a repository (or a `docs/` folder).
-2. In the repository's **Settings → Pages**, choose **Deploy from a branch** with that branch and folder.
-3. Open `https://<user>.github.io/<repo>/`.
-
-The `.nojekyll` file tells Pages to serve the files as they are.
-
-**Copy link** stores the whole case in the address: the scene, the solver method, every changed setting, the object list and a sketched domain with its edge conditions. A colleague who opens the link gets the same case. Adding `?backend=cpu` to the address forces the WebAssembly LB solver, and `?backend=js` the JavaScript one.
 
 ## Browser support
 
