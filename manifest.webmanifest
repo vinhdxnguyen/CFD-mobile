@@ -1,6 +1,6 @@
 {
- "name": "Mobile App CFD",
- "short_name": "Mobile App CFD",
+ "name": "CFD-mobile",
+ "short_name": "CFD-mobile",
  "start_url": "./",
  "scope": "./",
  "display": "standalone",

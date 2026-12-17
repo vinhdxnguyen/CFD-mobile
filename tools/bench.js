@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /*
- * Mobile App CFD: solver benchmark and regression numbers, in Node (no browser).
+ * CFD-mobile: solver benchmark and regression numbers, in Node (no browser).
  *
  *   node tools/bench.js [--impl new|legacy] [--root DIR] [--case NAME] [--out FILE]
  *

@@ -1,5 +1,5 @@
 /*
- * Mobile App CFD: JavaScript lattice Boltzmann solver, the last resort for
+ * CFD-mobile: JavaScript lattice Boltzmann solver, the last resort for
  * browsers with neither WebGPU nor WebAssembly.
  *
  * The same algorithm as the WebGPU shaders in lbm-webgpu.js, rule for rule:

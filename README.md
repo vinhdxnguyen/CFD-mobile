@@ -1,4 +1,4 @@
-# Mobile App CFD
+# CFD-mobile
 
 A phone-friendly 2D flow simulator that runs entirely in the browser, with two solver methods for the same cases:
 

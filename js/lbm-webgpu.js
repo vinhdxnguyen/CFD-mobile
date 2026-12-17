@@ -1,5 +1,5 @@
 /*
- * Mobile App CFD: WebGPU solver.
+ * CFD-mobile: WebGPU solver.
  *
  * The WGSL is generated from the tables in config.js, so every direction is
  * unrolled and the lattice constants and mask codes cannot drift from the CPU

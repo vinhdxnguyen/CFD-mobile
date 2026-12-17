@@ -1,5 +1,5 @@
 /*
- * Mobile App CFD: field renderer for a 2D canvas.
+ * CFD-mobile: field renderer for a 2D canvas.
  *
  * Draws cell fields (mac = rho | ux | uy, plus the cell mask) from any solver
  * that keeps them on the CPU side. The picture is the same as the WebGPU

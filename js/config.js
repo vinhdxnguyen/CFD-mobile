@@ -1,5 +1,5 @@
 /*
- * Mobile App CFD: shared configuration.
+ * CFD-mobile: shared configuration.
  *
  * Every model constant, user parameter, scene preset, object type, field
  * definition and colour map lives in this file, so every solver and the UI

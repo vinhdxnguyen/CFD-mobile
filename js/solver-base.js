@@ -1,5 +1,5 @@
 /*
- * Mobile App CFD: solver base class.
+ * CFD-mobile: solver base class.
  *
  * Every solver, whatever its method (lattice Boltzmann, finite volume) and
  * hardware (GPU, WebAssembly, JavaScript), extends LBM.Solver and keeps this

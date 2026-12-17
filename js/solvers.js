@@ -1,5 +1,5 @@
 /*
- * Mobile App CFD: solver registry and device sizing.
+ * CFD-mobile: solver registry and device sizing.
  *
  * LBM.SOLVERS lists the methods: the backends that can run each (best first),
  * the method to fall back to, and how its read-outs are worded. LBM.BACKENDS
