@@ -1,8 +1,8 @@
 [package]
-name = "pocket_flow_fvm"
+name = "pocket_flow_core"
 version = "0.1.0"
 edition = "2021"
-description = "Pocket Flow 2D: incompressible finite volume solver (MAC grid, projection) for WebAssembly"
+description = "Pocket Flow 2D: lattice Boltzmann and finite volume solver kernels for WebAssembly"
 license = "MIT"
 
 [lib]

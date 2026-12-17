@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "pocket_flow_fvm"
+name = "pocket_flow_core"
 version = "0.1.0"
