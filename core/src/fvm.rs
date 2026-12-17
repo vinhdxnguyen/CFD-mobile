@@ -153,29 +153,22 @@ pub struct Fvm {
     adv_iters: u32,
 }
 
-#[inline(always)]
-fn van_leer(r: f64) -> f64 {
-    (r + r.abs()) / (1.0 + r.abs())
-}
-
-/// Face value by the TVD rule. a: transporting velocity; lo/hi: values on the
-/// two sides; llo/hhi: the next values out, with flags that switch the limiter
-/// off when they are ghost reflections.
+/// Face value by the TVD rule with the van Leer limiter. a: transporting velocity;
+/// lo/hi: values on the two sides; llo/hhi: the next values out, with flags that
+/// switch the limiter off when they are ghost reflections.
+///
+/// With up the upwind value, dn the downwind one and far the value behind up:
+///   face = up + phi(r) (dn - up) / 2,   r = (up - far) / (dn - up),   phi(r) = (r + |r|) / (1 + |r|)
+/// written with one division: phi(r) (dn - up) = (num |den| + |num| den) / (|den| + |num|).
 #[inline(always)]
 fn tvd(a: f64, llo: f64, lo: f64, hi: f64, hhi: f64, ok_lo: bool, ok_hi: bool) -> f64 {
-    if a >= 0.0 {
-        let den = hi - lo;
-        if !ok_lo || den.abs() < 1e-30 {
-            return lo;
-        }
-        lo + 0.5 * van_leer((lo - llo) / den) * den
-    } else {
-        let den = lo - hi;
-        if !ok_hi || den.abs() < 1e-30 {
-            return hi;
-        }
-        hi + 0.5 * van_leer((hi - hhi) / den) * den
+    let (up, dn, far, ok) = if a >= 0.0 { (lo, hi, llo, ok_lo) } else { (hi, lo, hhi, ok_hi) };
+    let den = dn - up;
+    if !ok || den.abs() < 1e-30 {
+        return up;
     }
+    let num = up - far;
+    up + 0.5 * (num * den.abs() + num.abs() * den) / (den.abs() + num.abs())
 }
 
 #[inline(always)]
@@ -214,10 +207,33 @@ fn split_runs(raw: &[Run], std_off: i32, plain: &dyn Fn(usize) -> bool) -> Vec<R
     out
 }
 
-/// y = A x on all cells (y = 0 off the fluid). Links are cell indices or n, the zero slot.
+/// y = A x on all cells (y = 0 off the fluid); returns x . y.
+/// Links are cell indices or n, the zero slot.
 #[inline(never)]
-fn apply_a(n: usize, nb: &[u32], diag: &[f64], x: &[f64], y: &mut [f64]) {
+fn apply_a(n: usize, nb: &[u32], diag: &[f64], x: &[f64], y: &mut [f64]) -> f64 {
     let (nb, diag, x, y) = (&nb[..4 * n], &diag[..n], &x[..n + 1], &mut y[..n]);
+    let mut dot = 0.0;
+    for c in 0..n {
+        // the links are <= n by construction (build_pressure)
+        unsafe {
+            let xc = *x.get_unchecked(c);
+            let mut acc = *diag.get_unchecked(c) * xc;
+            acc -= *x.get_unchecked(*nb.get_unchecked(4 * c) as usize);
+            acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 1) as usize);
+            acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 2) as usize);
+            acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 3) as usize);
+            *y.get_unchecked_mut(c) = acc;
+            dot += xc * acc;
+        }
+    }
+    dot
+}
+
+/// r -= A x on all cells; returns the largest |r|.
+#[inline(never)]
+fn residual(n: usize, nb: &[u32], diag: &[f64], x: &[f64], r: &mut [f64]) -> f64 {
+    let (nb, diag, x, r) = (&nb[..4 * n], &diag[..n], &x[..n + 1], &mut r[..n]);
+    let mut rmax: f64 = 0.0;
     for c in 0..n {
         // the links are <= n by construction (build_pressure)
         unsafe {
@@ -226,9 +242,12 @@ fn apply_a(n: usize, nb: &[u32], diag: &[f64], x: &[f64], y: &mut [f64]) {
             acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 1) as usize);
             acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 2) as usize);
             acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 3) as usize);
-            *y.get_unchecked_mut(c) = acc;
+            let v = *r.get_unchecked(c) - acc;
+            *r.get_unchecked_mut(c) = v;
+            rmax = rmax.max(v.abs());
         }
     }
+    rmax
 }
 
 impl Fvm {
@@ -1105,12 +1124,7 @@ impl Fvm {
         if self.n_fluid == 0 {
             return 0;
         }
-        apply_a(n, &self.nb, &self.diag, &self.p, &mut self.q);
-        let mut rmax: f64 = 0.0;
-        for c in 0..n {
-            self.r[c] -= self.q[c];
-            rmax = rmax.max(self.r[c].abs());
-        }
+        let mut rmax = residual(n, &self.nb, &self.diag, &self.p, &mut self.r);
         self.last_res = rmax;
         if rmax <= tol {
             return 0;
@@ -1124,11 +1138,7 @@ impl Fvm {
         let mut it = 0;
         while it < self.max_iter {
             it += 1;
-            apply_a(n, &self.nb, &self.diag, &self.d, &mut self.q);
-            let mut dq = 0.0;
-            for c in 0..n {
-                dq += self.d[c] * self.q[c];
-            }
+            let dq = apply_a(n, &self.nb, &self.diag, &self.d, &mut self.q);
             if dq.abs() < 1e-300 {
                 break;
             }
