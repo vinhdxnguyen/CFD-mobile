@@ -22,6 +22,10 @@
 //!   * level 0 has no stored matrix: it reads the solver's four neighbour
 //!     links per cell (off-diagonal entries are all -1), on the grid's own
 //!     numbering, with one extra zero slot standing in for missing links;
+//!     its sweeps visit only the fluid cells, as chains linked west to east;
+//!   * a Gauss-Seidel sweep adds the unknown it has just updated last, so the
+//!     other terms of the next row do not wait for it (level 0 keeps it in a
+//!     register along a chain, coarse rows store their columns in that order);
 //!   * coarse levels keep their off-diagonal entries in CSR form (the entries
 //!     are sums of -1, exact in single precision);
 //!   * the residual is restricted as it is computed, so no level stores it;
@@ -45,7 +49,8 @@ pub struct Mg {
     dinv0: Vec<f32>, // 0 on non-fluid cells, which keeps their x at zero
     agg0: Vec<u32>,  // aggregate of each cell; non-fluid cells point at the spare slot of level 1
     x0: Vec<f32>,    // n + 1 entries, the last one stays zero
-    b0: Vec<f32>,
+    b0: Vec<f32>,    // stays zero on non-fluid cells
+    chains: Vec<(u32, u32)>, // fluid cells: first cell and length of each stretch linked west to east
     levels: Vec<Level>, // levels 1, 2, ...
     chol: Vec<f64>,     // lower triangle of the coarsest matrix, dense row-major
     cx: Vec<f64>,
@@ -126,7 +131,10 @@ fn galerkin(nc: usize, agg: &[u32], row: &dyn Fn(usize, &mut dyn FnMut(u32, f32)
         for &i in &members[start[a] as usize..start[a + 1] as usize] {
             row(i as usize, &mut |c, v| ent.push((c, v)));
         }
-        ent.sort_unstable_by_key(|e| e.0);
+        // columns above the diagonal first, then those below, each in rising order: a forward
+        // sweep then reads the unknown it has just updated last, and so does a backward
+        // sweep, which walks the row from its end
+        ent.sort_unstable_by_key(|e| ((e.0 as usize) < a, e.0));
         let mut last = u32::MAX;
         for &(c, v) in ent.iter() {
             if c as usize == a {
@@ -167,7 +175,7 @@ impl Level {
         let x = &mut self.x[..];
         for i in (0..self.n).rev() {
             let mut s = b[i];
-            for k in rowptr[i] as usize..rowptr[i + 1] as usize {
+            for k in (rowptr[i] as usize..rowptr[i + 1] as usize).rev() {
                 s -= val[k] * x[col[k] as usize];
             }
             x[i] = s * dinv[i];
@@ -220,6 +228,19 @@ impl Mg {
         if !(0..n).any(fluid) {
             return None;
         }
+        // the level-0 sweeps index without bounds checks: every link is a cell index or n
+        assert!(nb.len() >= 4 * n && diag.len() >= n && nb[..4 * n].iter().all(|&b| b as usize <= n));
+        let mut chains: Vec<(u32, u32)> = Vec::new();
+        for c in 0..n {
+            if !fluid(c) {
+                continue;
+            }
+            match chains.last_mut() {
+                Some(s) if (s.0 + s.1) as usize == c && nb[4 * c] as usize == c - 1 && nb[4 * c - 3] as usize == c => s.1 += 1,
+                _ => chains.push((c as u32, 1)),
+            }
+        }
+        chains.shrink_to_fit();
         // level 0 -> level 1
         let block = |c: usize| ((c % nx) / 2, (c / nx) / 2);
         let mut parent: Vec<u32> = (0..n as u32).collect();
@@ -282,6 +303,7 @@ impl Mg {
             agg0,
             x0: vec![0.0; n + 1],
             b0: vec![0.0; n + 1],
+            chains,
             levels,
             chol: Vec::new(),
             cx: Vec::new(),
@@ -401,22 +423,32 @@ impl Mg {
         }
     }
 
-    // The three level-0 sweeps index without bounds checks: every link is a cell
-    // index or n (the zero slot); `apply` checks that once per call.
+    // The level-0 sweeps run over the chains of fluid cells (the others keep x = 0)
+    // and index without bounds checks: every link is a cell index or n, the zero
+    // slot, which `build` checks.
+
+    // A Gauss-Seidel sweep is one long chain: each cell waits for the cell before it.
+    // Within a chain of cells that value is kept at hand and added last, after the sum
+    // of the other three neighbours, so the wait per cell is one addition and one product.
 
     #[inline(never)]
     fn gs0_forward(&mut self, nb: &[u32]) {
         let n = self.n;
         let (x, b, dinv) = (&mut self.x0[..n + 1], &self.b0[..n], &self.dinv0[..n]);
         let nb = &nb[..4 * n];
-        for c in 0..n {
+        for &(s, len) in &self.chains {
+            let (s, e) = (s as usize, (s + len) as usize);
             unsafe {
-                let s = *b.get_unchecked(c)
-                    + *x.get_unchecked(*nb.get_unchecked(4 * c) as usize)
-                    + *x.get_unchecked(*nb.get_unchecked(4 * c + 1) as usize)
-                    + *x.get_unchecked(*nb.get_unchecked(4 * c + 2) as usize)
-                    + *x.get_unchecked(*nb.get_unchecked(4 * c + 3) as usize);
-                *x.get_unchecked_mut(c) = s * *dinv.get_unchecked(c);
+                // west of the first cell: a cell of another chain, or the zero slot
+                let mut last = *x.get_unchecked(*nb.get_unchecked(4 * s) as usize);
+                for c in s..e {
+                    let rest = *b.get_unchecked(c)
+                        + *x.get_unchecked(*nb.get_unchecked(4 * c + 1) as usize)
+                        + *x.get_unchecked(*nb.get_unchecked(4 * c + 2) as usize)
+                        + *x.get_unchecked(*nb.get_unchecked(4 * c + 3) as usize);
+                    last = (rest + last) * *dinv.get_unchecked(c);
+                    *x.get_unchecked_mut(c) = last;
+                }
             }
         }
     }
@@ -426,14 +458,19 @@ impl Mg {
         let n = self.n;
         let (x, b, dinv) = (&mut self.x0[..n + 1], &self.b0[..n], &self.dinv0[..n]);
         let nb = &nb[..4 * n];
-        for c in (0..n).rev() {
+        for &(s, len) in self.chains.iter().rev() {
+            let (s, e) = (s as usize, (s + len) as usize);
             unsafe {
-                let s = *b.get_unchecked(c)
-                    + *x.get_unchecked(*nb.get_unchecked(4 * c) as usize)
-                    + *x.get_unchecked(*nb.get_unchecked(4 * c + 1) as usize)
-                    + *x.get_unchecked(*nb.get_unchecked(4 * c + 2) as usize)
-                    + *x.get_unchecked(*nb.get_unchecked(4 * c + 3) as usize);
-                *x.get_unchecked_mut(c) = s * *dinv.get_unchecked(c);
+                // east of the last cell
+                let mut last = *x.get_unchecked(*nb.get_unchecked(4 * e - 3) as usize);
+                for c in (s..e).rev() {
+                    let rest = *b.get_unchecked(c)
+                        + *x.get_unchecked(*nb.get_unchecked(4 * c) as usize)
+                        + *x.get_unchecked(*nb.get_unchecked(4 * c + 2) as usize)
+                        + *x.get_unchecked(*nb.get_unchecked(4 * c + 3) as usize);
+                    last = (rest + last) * *dinv.get_unchecked(c);
+                    *x.get_unchecked_mut(c) = last;
+                }
             }
         }
     }
@@ -447,31 +484,32 @@ impl Mg {
         for v in cb.iter_mut() {
             *v = 0.0;
         }
-        for c in 0..n {
-            let s = unsafe {
-                *b.get_unchecked(c) - *diag.get_unchecked(c) * *x.get_unchecked(c)
-                    + *x.get_unchecked(*nb.get_unchecked(4 * c) as usize)
-                    + *x.get_unchecked(*nb.get_unchecked(4 * c + 1) as usize)
-                    + *x.get_unchecked(*nb.get_unchecked(4 * c + 2) as usize)
-                    + *x.get_unchecked(*nb.get_unchecked(4 * c + 3) as usize)
-            };
-            cb[agg[c] as usize] += s;
+        for &(s, len) in &self.chains {
+            for c in s as usize..(s + len) as usize {
+                let s = unsafe {
+                    *b.get_unchecked(c) - *diag.get_unchecked(c) * *x.get_unchecked(c)
+                        + *x.get_unchecked(*nb.get_unchecked(4 * c) as usize)
+                        + *x.get_unchecked(*nb.get_unchecked(4 * c + 1) as usize)
+                        + *x.get_unchecked(*nb.get_unchecked(4 * c + 2) as usize)
+                        + *x.get_unchecked(*nb.get_unchecked(4 * c + 3) as usize)
+                };
+                cb[agg[c] as usize] += s;
+            }
         }
     }
 
     /// z = M^-1 r on grid vectors. `rmax` is the largest |r|: the residual is scaled
     /// by it to order one before it is narrowed to single precision.
-    pub fn apply(&mut self, nb: &[u32], r: &[f64], rmax: f64, z: &mut [f64]) {
+    /// Safety: `nb` holds the links the hierarchy was built from, unchanged.
+    pub unsafe fn apply(&mut self, nb: &[u32], r: &[f64], rmax: f64, z: &mut [f64]) {
         let n = self.n;
         assert!(nb.len() >= 4 * n && r.len() >= n && z.len() >= n);
-        let mut top = 0u32;
-        for &b in &nb[..4 * n] {
-            top = top.max(b);
-        }
-        assert!(top as usize <= n);
         let scale = if rmax > 0.0 { 1.0 / rmax } else { 1.0 };
-        for c in 0..n {
-            self.b0[c] = if self.dinv0[c] != 0.0 { (r[c] * scale) as f32 } else { 0.0 };
+        for &(s, len) in &self.chains {
+            let (s, e) = (s as usize, (s + len) as usize);
+            for (b, &r) in self.b0[s..e].iter_mut().zip(&r[s..e]) {
+                *b = (r * scale) as f32;
+            }
         }
         for x in self.x0.iter_mut() {
             *x = 0.0;
@@ -484,15 +522,18 @@ impl Mg {
         {
             let alpha = self.alpha;
             let cx = &self.levels[0].x;
-            for c in 0..n {
-                self.x0[c] += alpha * cx[self.agg0[c] as usize];
+            for &(s, len) in &self.chains {
+                let (s, e) = (s as usize, (s + len) as usize);
+                for (x, &a) in self.x0[s..e].iter_mut().zip(&self.agg0[s..e]) {
+                    *x += alpha * cx[a as usize];
+                }
             }
         }
         for _ in 0..self.sweeps {
             self.gs0_backward(nb);
         }
-        for c in 0..n {
-            z[c] = self.x0[c] as f64 * rmax;
+        for (z, &x) in z[..n].iter_mut().zip(&self.x0[..n]) {
+            *z = x as f64 * rmax;
         }
     }
 }

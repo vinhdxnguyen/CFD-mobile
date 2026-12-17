@@ -29,11 +29,19 @@
 //! Layout for large grids:
 //!   * the unknown faces are kept as runs of consecutive faces in a row; a run
 //!     is "plain" when every face its stencil reads is a stored value, and then
-//!     the momentum loop needs no ghost rules and each x flux is computed once;
+//!     the momentum loop needs no ghost rules, each flux between two faces is
+//!     computed once, and the loop runs two faces at a time where WebAssembly
+//!     SIMD is built in;
+//!   * the fluid cells are kept as spans of consecutive cells in a row, for the
+//!     loops over cells;
 //!   * the pressure vectors cover all grid cells plus one zero slot that
 //!     stands in for a missing neighbour, so the solver loops have no branches;
+//!     a cell keeps its links in fixed slots (west, east, south, north), and
+//!     stretches of cells with all four direct neighbours take the plain
+//!     five-point stencil without reading the links;
 //!   * tables needed only while a geometry is set up are freed afterwards.
 
+use crate::lanes::{Vd, WideD};
 use crate::mg;
 use crate::{Advance, Kernel, P_CFL, P_CS2, P_DRIVE, P_DT_MAX, P_MAX_ITER, P_NU, P_SPONGE_NU_MAX, P_SPONGE_TAU, P_TOL, P_UIN};
 
@@ -59,7 +67,8 @@ const F_REFLECT: u8 = 7; // ghost inside a no-slip solid: minus the face that re
 const F_MIRROR: u8 = 8; // ghost outside a free-slip edge: plus the face that reads it
 
 /// `len` unknown faces k, k + 1, ... in one row. Face k + t has cell b + t on its high
-/// side and cell b + t + a_off on its low side.
+/// side and cell b + t + a_off on its low side. `south`: a plain run whose faces one
+/// row below are plain too, so their north fluxes are this run's south fluxes.
 #[derive(Clone, Copy)]
 struct Run {
     k: u32,
@@ -67,6 +76,7 @@ struct Run {
     a_off: i32,
     len: u32,
     plain: bool,
+    south: bool,
 }
 
 /// Modified incomplete Cholesky, MIC(0) (Bridson), on the non-wrapping links: preconditioner option 0.
@@ -101,6 +111,7 @@ pub struct Fvm {
     vkind: Vec<u8>,
     runs_u: Vec<Run>,
     runs_v: Vec<Run>,
+    flux: Vec<f64>, // north fluxes of the row the momentum loop did last, by column
     // filled faces, in order
     fix_u: Vec<(u32, i32, i32)>, // face, velocity cell or -1, second velocity cell or -1
     fix_v: Vec<(u32, i32, i32)>,
@@ -116,7 +127,9 @@ pub struct Fvm {
     pres_cells: Vec<u32>,
     pres_links: Vec<(u32, u32)>, // fluid cell, fixed-pressure cell across an unknown face
     n_fluid: usize,
+    spans: Vec<(u32, u32)>, // fluid cells: first cell and length of each stretch in a row
     nb: Vec<u32>, // 4 pressure links per cell (cell index, or n for none)
+    inner: Vec<(u32, u32)>, // stretches of cells whose links are their four grid neighbours and whose diagonal is 4
     diag: Vec<f64>,
     p: Vec<f64>, // the pressure vectors have n + 1 entries; the last one stays zero
     r: Vec<f64>,
@@ -185,21 +198,213 @@ fn push_face(runs: &mut Vec<Run>, k: usize, a: i32, b: i32) {
             return;
         }
     }
-    runs.push(Run { k: k as u32, b: b as u32, a_off, len: 1, plain: false });
+    runs.push(Run { k: k as u32, b: b as u32, a_off, len: 1, plain: false, south: false });
 }
 
-/// Split runs where the plain flag changes.
-fn split_runs(raw: &[Run], std_off: i32, plain: &dyn Fn(usize) -> bool) -> Vec<Run> {
+/// The TVD face value on lanes, where every value the stencil reads is a real one:
+/// the same arithmetic as `tvd`, with selects in place of its branches.
+#[inline(always)]
+fn tvd_lanes<V: Vd>(a: V, llo: V, lo: V, hi: V, hhi: V) -> V {
+    let zero = V::splat(0.0);
+    let up = V::pick_ge(a, zero, lo, hi);
+    let dn = V::pick_ge(a, zero, hi, lo);
+    let far = V::pick_ge(a, zero, llo, hhi);
+    let den = dn - up;
+    let num = up - far;
+    let (ad, an) = (den.abs(), num.abs());
+    let val = up + V::splat(0.5) * (num * ad + an * den) / (ad + an);
+    V::pick_lt(ad, V::splat(1e-30), up, val)
+}
+
+/// H on faces t0 .. len of a plain u run, V::LANES at a time; returns the first face not
+/// done. `fw` carries the flux through the west side from one face to the next, and
+/// `fl` the north fluxes by column from one row to the next.
+/// Safety: the run and the two faces around it in each direction lie inside u, the
+/// v faces and cells around it inside v and nu_eff, and its columns inside fl.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn u_plain<V: Vd>(u: *const f64, v: *const f64, nu_eff: *const f64, out: *mut f64, fl: *mut f64, ws: usize, vs: usize, k0: usize, kv0: usize, b0: usize, south: bool, t0: usize, len: usize, fw: &mut f64) -> usize {
+    let (half, four) = (V::splat(0.5), V::splat(4.0));
+    let col0 = k0 % ws;
+    let mut fe_last = V::splat(*fw);
+    let mut t = t0;
+    while t + V::LANES <= len {
+        let (k, kv, b) = (k0 + t, kv0 + t, b0 + t);
+        let uc = V::load(u.add(k));
+        let ue = V::load(u.add(k + 1));
+        let uw = V::load(u.add(k - 1));
+        let uee = V::load(u.add(k + 2));
+        let un = V::load(u.add(k + ws));
+        let us = V::load(u.add(k - ws));
+        let unn = V::load(u.add(k + 2 * ws));
+        let ae = half * (uc + ue);
+        let an = half * (V::load(v.add(kv + vs - 1)) + V::load(v.add(kv + vs)));
+        let fe = ae * tvd_lanes(ae, uw, uc, ue, uee);
+        let fnn = an * tvd_lanes(an, us, uc, un, unn);
+        let fs = if south {
+            V::load(fl.add(col0 + t))
+        } else {
+            let uss = V::load(u.add(k - 2 * ws));
+            let as_ = half * (V::load(v.add(kv - 1)) + V::load(v.add(kv)));
+            as_ * tvd_lanes(as_, uss, us, uc, un)
+        };
+        fnn.store(fl.add(col0 + t));
+        let fw = V::carry(fe_last, fe);
+        let nu = half * (V::load(nu_eff.add(b - 1)) + V::load(nu_eff.add(b)));
+        ((fe - fw + fnn - fs).neg() + nu * (ue + uw + un + us - four * uc)).store(out.add(k));
+        fe_last = fe;
+        t += V::LANES;
+    }
+    *fw = fe_last.last();
+    t
+}
+
+/// The same for a plain v run; `nx` is the cell row stride.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn v_plain<V: Vd>(u: *const f64, v: *const f64, nu_eff: *const f64, out: *mut f64, fl: *mut f64, ws: usize, vs: usize, nx: usize, k0: usize, ku0: usize, b0: usize, south: bool, t0: usize, len: usize, fw: &mut f64) -> usize {
+    let (half, four) = (V::splat(0.5), V::splat(4.0));
+    let col0 = k0 % vs;
+    let mut fe_last = V::splat(*fw);
+    let mut t = t0;
+    while t + V::LANES <= len {
+        let (k, ku, b) = (k0 + t, ku0 + t, b0 + t);
+        let vc = V::load(v.add(k));
+        let vn = V::load(v.add(k + vs));
+        let vs_ = V::load(v.add(k - vs));
+        let vnn = V::load(v.add(k + 2 * vs));
+        let ve = V::load(v.add(k + 1));
+        let vw = V::load(v.add(k - 1));
+        let vee = V::load(v.add(k + 2));
+        let an = half * (vc + vn);
+        let ae = half * (V::load(u.add(ku + 1 - ws)) + V::load(u.add(ku + 1)));
+        let fnn = an * tvd_lanes(an, vs_, vc, vn, vnn);
+        let fs = if south {
+            V::load(fl.add(col0 + t))
+        } else {
+            let vss = V::load(v.add(k - 2 * vs));
+            let as_ = half * (vs_ + vc);
+            as_ * tvd_lanes(as_, vss, vs_, vc, vn)
+        };
+        fnn.store(fl.add(col0 + t));
+        let fe = ae * tvd_lanes(ae, vw, vc, ve, vee);
+        let fw = V::carry(fe_last, fe);
+        let nu = half * (V::load(nu_eff.add(b - nx)) + V::load(nu_eff.add(b)));
+        ((fe - fw + fnn - fs).neg() + nu * (ve + vw + vn + vs_ - four * vc)).store(out.add(k));
+        fe_last = fe;
+        t += V::LANES;
+    }
+    *fw = fe_last.last();
+    t
+}
+
+/// Viscosity constants of one step.
+#[derive(Clone, Copy)]
+struct NuCoef {
+    nu: f64,
+    sponge: f64,
+    cs2: f64,
+}
+
+/// Effective viscosity on the fluid cells c0 .. end of one row, V::LANES at a time;
+/// returns the first cell not done and keeps the largest value in `top`. The u faces
+/// of cell c start at c + du and its v faces at c + dv.
+/// Safety: the cells lie inside sw and out, and their faces, with one more on every
+/// side, inside u and v.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn nu_span<V: Vd>(u: *const f64, v: *const f64, sw: *const f32, out: *mut f64, du: usize, dv: usize, ws: usize, w: usize, c0: usize, end: usize, k: &NuCoef, top: &mut V) -> usize {
+    let (half, two) = (V::splat(0.5), V::splat(2.0));
+    let mut c = c0;
+    while c + V::LANES <= end {
+        let s = V::load_f32(sw.add(c));
+        let mut nu = V::splat(k.nu) + V::splat(k.sponge) * s * s;
+        if k.cs2 > 0.0 {
+            let (ku, kv) = (c + du, c + dv);
+            let dudx = V::load(u.add(ku + 1)) - V::load(u.add(ku));
+            let dvdy = V::load(v.add(kv + w)) - V::load(v.add(kv));
+            let ucn = half * (V::load(u.add(ku + ws)) + V::load(u.add(ku + 1 + ws)));
+            let ucs = half * (V::load(u.add(ku - ws)) + V::load(u.add(ku + 1 - ws)));
+            let vce = half * (V::load(v.add(kv + 1)) + V::load(v.add(kv + 1 + w)));
+            let vcw = half * (V::load(v.add(kv - 1)) + V::load(v.add(kv - 1 + w)));
+            let sxy = half * (ucn - ucs) + half * (vce - vcw);
+            let sm = (two * (dudx * dudx + dvdy * dvdy) + sxy * sxy).sqrt();
+            nu = nu + V::splat(k.cs2) * sm;
+        }
+        *top = top.max_of(nu);
+        nu.store(out.add(c));
+        c += V::LANES;
+    }
+    c
+}
+
+/// Minus the divergence over dt on the fluid cells c0 .. end of one row.
+/// Safety: as for `nu_span`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn div_span<V: Vd>(u: *const f64, v: *const f64, out: *mut f64, du: usize, dv: usize, w: usize, c0: usize, end: usize, dt: f64) -> usize {
+    let dtv = V::splat(dt);
+    let mut c = c0;
+    while c + V::LANES <= end {
+        let (ku, kv) = (c + du, c + dv);
+        let div = V::load(u.add(ku + 1)) - V::load(u.add(ku)) + V::load(v.add(kv + w)) - V::load(v.add(kv));
+        (div.neg() / dtv).store(out.add(c));
+        c += V::LANES;
+    }
+    c
+}
+
+/// The largest |x|; a NaN is passed over.
+fn max_abs(x: &[f64], start: f64) -> f64 {
+    let mut i = 0;
+    let mut top = WideD::splat(start);
+    while i + WideD::LANES <= x.len() {
+        // in range by the loop condition
+        top = top.max_of(unsafe { WideD::load(x.as_ptr().add(i)) }.abs());
+        i += WideD::LANES;
+    }
+    let mut m = top.hmax();
+    for &a in &x[i..] {
+        m = m.max(a.abs());
+    }
+    m
+}
+
+/// Split runs where the plain flag changes, and plain runs where the faces one row
+/// below (`stride` faces back) start or stop being plain too.
+fn split_runs(raw: &[Run], std_off: i32, stride: usize, n_faces: usize, plain: &dyn Fn(usize) -> bool) -> Vec<Run> {
+    let mut is_plain = vec![false; n_faces];
+    // the fluxes pass from row to row only if the runs come in face order
+    let mut ordered = true;
+    let mut end = 0u32;
+    for r in raw {
+        ordered &= r.k >= end;
+        end = r.k + r.len;
+        if r.a_off == std_off {
+            for k in r.k as usize..(r.k + r.len) as usize {
+                is_plain[k] = plain(k);
+            }
+        }
+    }
+    let class = |k: usize| -> u8 {
+        if !is_plain[k] {
+            0
+        } else if ordered && k >= stride && is_plain[k - stride] {
+            2
+        } else {
+            1
+        }
+    };
     let mut out: Vec<Run> = Vec::with_capacity(raw.len());
     for r in raw {
         let mut t0 = 0u32;
         while t0 < r.len {
-            let pl = r.a_off == std_off && plain((r.k + t0) as usize);
+            let cl = class((r.k + t0) as usize);
             let mut t1 = t0 + 1;
-            while t1 < r.len && (r.a_off == std_off && plain((r.k + t1) as usize)) == pl {
+            while t1 < r.len && class((r.k + t1) as usize) == cl {
                 t1 += 1;
             }
-            out.push(Run { k: r.k + t0, b: r.b + t0, a_off: r.a_off, len: t1 - t0, plain: pl });
+            out.push(Run { k: r.k + t0, b: r.b + t0, a_off: r.a_off, len: t1 - t0, plain: cl > 0, south: cl == 2 });
             t0 = t1;
         }
     }
@@ -207,47 +412,105 @@ fn split_runs(raw: &[Run], std_off: i32, plain: &dyn Fn(usize) -> bool) -> Vec<R
     out
 }
 
+/// A x on the inner cells c0 .. end, whose four links are the grid neighbours and whose
+/// diagonal is 4, V::LANES at a time: y = A x, and x . y is added to `dot` cell by cell.
+/// Returns the first cell not done.
+/// Safety: cells c0 - nx .. end + nx lie inside x, and c0 .. end inside y.
+#[inline(always)]
+unsafe fn a_inner<V: Vd>(x: *const f64, y: *mut f64, nx: usize, c0: usize, end: usize, dot: &mut f64) -> usize {
+    let four = V::splat(4.0);
+    let mut c = c0;
+    while c + V::LANES <= end {
+        let xc = V::load(x.add(c));
+        let acc = four * xc - V::load(x.add(c - 1)) - V::load(x.add(c + 1)) - V::load(x.add(c - nx)) - V::load(x.add(c + nx));
+        acc.store(y.add(c));
+        *dot = (xc * acc).add_to(*dot);
+        c += V::LANES;
+    }
+    c
+}
+
+/// r -= A x on the inner cells c0 .. end; keeps the largest |r| in `top`.
+/// Safety: as for `a_inner`, with r in place of y.
+#[inline(always)]
+unsafe fn r_inner<V: Vd>(x: *const f64, r: *mut f64, nx: usize, c0: usize, end: usize, top: &mut V) -> usize {
+    let four = V::splat(4.0);
+    let mut c = c0;
+    while c + V::LANES <= end {
+        let acc = four * V::load(x.add(c)) - V::load(x.add(c - 1)) - V::load(x.add(c + 1)) - V::load(x.add(c - nx)) - V::load(x.add(c + nx));
+        let v = V::load(r.add(c)) - acc;
+        v.store(r.add(c));
+        *top = top.max_of(v.abs());
+        c += V::LANES;
+    }
+    c
+}
+
+/// The cells from the last inner stretch to the next one, then that stretch: `f` gets
+/// each stretch of `inner` in turn with the first cell before it that is not done.
+/// Every stretch is checked to lie at least one row inside the grid.
+#[inline(always)]
+fn stretches(n: usize, nx: usize, inner: &[(u32, u32)], mut f: impl FnMut(usize, usize, usize)) {
+    let mut c = 0;
+    for &(s, len) in inner {
+        let (s, e) = (s as usize, (s + len) as usize);
+        assert!(c <= s && s >= nx && e + nx <= n);
+        f(c, s, e);
+        c = e;
+    }
+    f(c, n, n);
+}
+
 /// y = A x on all cells (y = 0 off the fluid); returns x . y.
 /// Links are cell indices or n, the zero slot.
 #[inline(never)]
-fn apply_a(n: usize, nb: &[u32], diag: &[f64], x: &[f64], y: &mut [f64]) -> f64 {
+fn apply_a(n: usize, nx: usize, nb: &[u32], diag: &[f64], inner: &[(u32, u32)], x: &[f64], y: &mut [f64]) -> f64 {
     let (nb, diag, x, y) = (&nb[..4 * n], &diag[..n], &x[..n + 1], &mut y[..n]);
     let mut dot = 0.0;
-    for c in 0..n {
-        // the links are <= n by construction (build_pressure)
+    stretches(n, nx, inner, |from, s, e| {
+        // the links are <= n by construction (build_pressure); the inner cells are in range by `stretches`
         unsafe {
-            let xc = *x.get_unchecked(c);
-            let mut acc = *diag.get_unchecked(c) * xc;
-            acc -= *x.get_unchecked(*nb.get_unchecked(4 * c) as usize);
-            acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 1) as usize);
-            acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 2) as usize);
-            acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 3) as usize);
-            *y.get_unchecked_mut(c) = acc;
-            dot += xc * acc;
+            for c in from..s {
+                let xc = *x.get_unchecked(c);
+                let mut acc = *diag.get_unchecked(c) * xc;
+                acc -= *x.get_unchecked(*nb.get_unchecked(4 * c) as usize);
+                acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 1) as usize);
+                acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 2) as usize);
+                acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 3) as usize);
+                *y.get_unchecked_mut(c) = acc;
+                dot += xc * acc;
+            }
+            let done = a_inner::<WideD>(x.as_ptr(), y.as_mut_ptr(), nx, s, e, &mut dot);
+            a_inner::<f64>(x.as_ptr(), y.as_mut_ptr(), nx, done, e, &mut dot);
         }
-    }
+    });
     dot
 }
 
 /// r -= A x on all cells; returns the largest |r|.
 #[inline(never)]
-fn residual(n: usize, nb: &[u32], diag: &[f64], x: &[f64], r: &mut [f64]) -> f64 {
+fn residual(n: usize, nx: usize, nb: &[u32], diag: &[f64], inner: &[(u32, u32)], x: &[f64], r: &mut [f64]) -> f64 {
     let (nb, diag, x, r) = (&nb[..4 * n], &diag[..n], &x[..n + 1], &mut r[..n]);
     let mut rmax: f64 = 0.0;
-    for c in 0..n {
-        // the links are <= n by construction (build_pressure)
+    let mut wide = WideD::splat(0.0);
+    stretches(n, nx, inner, |from, s, e| {
+        // the links are <= n by construction (build_pressure); the inner cells are in range by `stretches`
         unsafe {
-            let mut acc = *diag.get_unchecked(c) * *x.get_unchecked(c);
-            acc -= *x.get_unchecked(*nb.get_unchecked(4 * c) as usize);
-            acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 1) as usize);
-            acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 2) as usize);
-            acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 3) as usize);
-            let v = *r.get_unchecked(c) - acc;
-            *r.get_unchecked_mut(c) = v;
-            rmax = rmax.max(v.abs());
+            for c in from..s {
+                let mut acc = *diag.get_unchecked(c) * *x.get_unchecked(c);
+                acc -= *x.get_unchecked(*nb.get_unchecked(4 * c) as usize);
+                acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 1) as usize);
+                acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 2) as usize);
+                acc -= *x.get_unchecked(*nb.get_unchecked(4 * c + 3) as usize);
+                let v = *r.get_unchecked(c) - acc;
+                *r.get_unchecked_mut(c) = v;
+                rmax = rmax.max(v.abs());
+            }
+            let done = r_inner::<WideD>(x.as_ptr(), r.as_mut_ptr(), nx, s, e, &mut wide);
+            r_inner::<f64>(x.as_ptr(), r.as_mut_ptr(), nx, done, e, &mut rmax);
         }
-    }
-    rmax
+    });
+    rmax.max_of(wide.hmax())
 }
 
 impl Fvm {
@@ -278,6 +541,7 @@ impl Fvm {
             vkind: vec![F_REFLECT; nvf],
             runs_u: Vec::new(),
             runs_v: Vec::new(),
+            flux: vec![0.0; (w + 1) as usize],
             fix_u: Vec::new(),
             fix_v: Vec::new(),
             cw_u: Vec::new(),
@@ -290,7 +554,9 @@ impl Fvm {
             pres_cells: Vec::new(),
             pres_links: Vec::new(),
             n_fluid: 0,
+            spans: Vec::new(),
             nb: vec![n as u32; 4 * n],
+            inner: Vec::new(),
             diag: vec![0.0; n],
             p: vec![0.0; n + 1],
             r: vec![0.0; n + 1],
@@ -460,6 +726,17 @@ impl Fvm {
                 self.pres_cells.push(c as u32);
             }
         }
+        self.spans.clear();
+        for c in 0..n {
+            if self.ctype[c] != C_FLUID {
+                continue;
+            }
+            match self.spans.last_mut() {
+                Some(s) if (s.0 + s.1) as usize == c && c % nx as usize != 0 => s.1 += 1,
+                _ => self.spans.push((c as u32, 1)),
+            }
+        }
+        self.spans.shrink_to_fit();
         for c in 0..n {
             let t = self.ctype[c];
             if t == C_VEL || t == C_ZERO {
@@ -621,13 +898,13 @@ impl Fvm {
         let (ws, vs) = ((w + 1) as usize, w as usize);
         {
             let kind = &self.ukind;
-            self.runs_u = split_runs(&raw_u, -1, &|k| {
+            self.runs_u = split_runs(&raw_u, -1, ws, nuf, &|k| {
                 real(kind[k + 1]) && real(kind[k - 1]) && real(kind[k + 2]) && real(kind[k - 2]) && real(kind[k + ws]) && real(kind[k - ws]) && real(kind[k + 2 * ws]) && real(kind[k - 2 * ws])
             });
         }
         {
             let kind = &self.vkind;
-            self.runs_v = split_runs(&raw_v, -nx, &|k| {
+            self.runs_v = split_runs(&raw_v, -nx, vs, nvf, &|k| {
                 real(kind[k + 1]) && real(kind[k - 1]) && real(kind[k + 2]) && real(kind[k - 2]) && real(kind[k + vs]) && real(kind[k - vs]) && real(kind[k + 2 * vs]) && real(kind[k - 2 * vs])
             });
         }
@@ -650,24 +927,26 @@ impl Fvm {
         let mut dirichlet = vec![false; n];
         {
             let (nb, diag, ctype, links) = (&mut self.nb, &mut self.diag, &self.ctype, &mut self.pres_links);
-            fn link(nb: &mut [u32], diag: &mut [f64], n: usize, a: usize, b: usize) {
-                for k in 0..4 {
-                    if nb[4 * a + k] as usize == n {
-                        nb[4 * a + k] = b as u32;
-                        break;
-                    }
+            // The link of cell a to cell b goes into the slot of its direction (0 west,
+            // 1 east, 2 south, 3 north), or into a free one if that slot is taken.
+            fn link(nb: &mut [u32], diag: &mut [f64], n: usize, a: usize, slot: usize, b: usize) {
+                let k = if nb[4 * a + slot] as usize == n { Some(slot) } else { (0..4).find(|&k| nb[4 * a + k] as usize == n) };
+                if let Some(k) = k {
+                    nb[4 * a + k] = b as u32;
                 }
                 diag[a] += 1.0;
             }
-            for run in self.runs_u.iter().chain(self.runs_v.iter()) {
+            let n_u = self.runs_u.len();
+            for (ri, run) in self.runs_u.iter().chain(self.runs_v.iter()).enumerate() {
+                let (lo, hi) = if ri < n_u { (0, 1) } else { (2, 3) };
                 for t in 0..run.len {
                     let b = (run.b + t) as usize;
                     let a = (b as i32 + run.a_off) as usize;
                     let fa = ctype[a] == C_FLUID;
                     let fb = ctype[b] == C_FLUID;
                     if fa && fb {
-                        link(nb, diag, n, a, b);
-                        link(nb, diag, n, b, a);
+                        link(nb, diag, n, a, hi, b);
+                        link(nb, diag, n, b, lo, a);
                     } else if fa {
                         diag[a] += 1.0;
                         dirichlet[a] = true;
@@ -705,6 +984,18 @@ impl Fvm {
             }
         }
         drop((seen, stack, dirichlet));
+        self.inner.clear();
+        for c in nx..n.saturating_sub(nx) {
+            let l = &self.nb[4 * c..4 * c + 4];
+            if self.diag[c] != 4.0 || l[0] as usize != c - 1 || l[1] as usize != c + 1 || l[2] as usize != c - nx || l[3] as usize != c + nx {
+                continue;
+            }
+            match self.inner.last_mut() {
+                Some(s) if (s.0 + s.1) as usize == c => s.1 += 1,
+                _ => self.inner.push((c as u32, 1)),
+            }
+        }
+        self.inner.shrink_to_fit();
         self.mic = None;
         self.mg = None; // free the old hierarchy before the new one is built
         self.mg = mg::Mg::build(nx, n, &self.nb, &self.diag);
@@ -890,50 +1181,58 @@ impl Fvm {
         }
     }
 
+    /// Offsets from a cell of row j to its west u face and its south v face.
+    #[inline(always)]
+    fn face_offsets(&self, j: usize) -> (usize, usize) {
+        let (nx, w, h) = (self.nx as usize, self.w as usize, HALO as usize);
+        ((j + h) * (w + 1) + h - j * nx, (j + h) * w + h - j * nx)
+    }
+
+    /// The spans are fluid cells of the grid, whose faces and the faces around them are stored.
+    fn check_spans(&self) {
+        let (n, w, rows) = (self.n, self.w as usize, (self.ny + 2 * HALO) as usize);
+        let inside = self.spans.iter().all(|&(s, len)| (s as usize) < n && (s + len) as usize <= n);
+        assert!(inside && HALO >= 1 && self.u.len() == (w + 1) * rows && self.v.len() == w * (rows + 1) && self.aux.len() == 3 * n && self.nu_eff.len() == n && self.r.len() > n);
+    }
+
+    /// Effective viscosity of every cell; returns the largest one in the fluid.
     #[inline(never)]
     fn compute_nu(&mut self) -> f64 {
-        let (nx, ny, n, w) = (self.nx as usize, self.ny as usize, self.n, self.w as usize);
-        let (h, ws) = (HALO as usize, w + 1);
-        let smag = self.cs2 > 0.0;
-        let mut numax: f64 = self.nu;
-        for j in 0..ny {
-            let (ku0, kv0, row) = ((j + h) * ws + h, (j + h) * w + h, j * nx);
-            for i in 0..nx {
-                let c = row + i;
-                let t = self.ctype[c];
-                if t == C_SOLID || t == C_SLIP {
-                    self.nu_eff[c] = self.nu;
-                    continue;
-                }
-                let sw = self.aux[2 * n + c] as f64;
-                let mut nu = self.nu + self.nu_sponge * sw * sw;
-                if t == C_FLUID {
-                    if smag {
-                        let (ku, kv) = (ku0 + i, kv0 + i);
-                        let (u, v) = (&self.u, &self.v);
-                        let dudx = u[ku + 1] - u[ku];
-                        let dvdy = v[kv + w] - v[kv];
-                        let ucn = 0.5 * (u[ku + ws] + u[ku + 1 + ws]);
-                        let ucs = 0.5 * (u[ku - ws] + u[ku + 1 - ws]);
-                        let vce = 0.5 * (v[kv + 1] + v[kv + 1 + w]);
-                        let vcw = 0.5 * (v[kv - 1] + v[kv - 1 + w]);
-                        let sxy = 0.5 * (ucn - ucs) + 0.5 * (vce - vcw);
-                        let sm = (2.0 * (dudx * dudx + dvdy * dvdy) + sxy * sxy).sqrt();
-                        nu += self.cs2 * sm;
-                    }
-                    if nu > numax {
-                        numax = nu;
-                    }
-                }
-                self.nu_eff[c] = nu;
+        let (nx, n, w) = (self.nx as usize, self.n, self.w as usize);
+        let k = NuCoef { nu: self.nu, sponge: self.nu_sponge, cs2: self.cs2 };
+        self.check_spans();
+        // cells outside the fluid: no eddy viscosity
+        let mut c = 0;
+        for &(s, len) in self.spans.iter().chain(core::iter::once(&(n as u32, 0))) {
+            for g in c..s as usize {
+                let t = self.ctype[g];
+                self.nu_eff[g] = if t == C_SOLID || t == C_SLIP {
+                    k.nu
+                } else {
+                    let sw = self.aux[2 * n + g] as f64;
+                    k.nu + k.sponge * sw * sw
+                };
+            }
+            c = (s + len) as usize;
+        }
+        let (u, v, sw, out) = (self.u.as_ptr(), self.v.as_ptr(), self.aux[2 * n..].as_ptr(), self.nu_eff.as_mut_ptr());
+        let mut wide = WideD::splat(k.nu);
+        let mut numax = k.nu;
+        for &(s, len) in &self.spans {
+            let (c0, end) = (s as usize, (s + len) as usize);
+            let (du, dv) = self.face_offsets(c0 / nx);
+            // in range by check_spans
+            unsafe {
+                let done = nu_span::<WideD>(u, v, sw, out, du, dv, w + 1, w, c0, end, &k, &mut wide);
+                nu_span::<f64>(u, v, sw, out, du, dv, w + 1, w, done, end, &k, &mut numax);
             }
         }
-        numax
+        numax.max_of(wide.hmax())
     }
 
     /// Advection and diffusion H on the unknown u faces, written into `out`.
     #[inline(never)]
-    fn rhs_u(&self, out: &mut [f64]) {
+    fn rhs_u(&self, out: &mut [f64], flux: &mut [f64]) {
         let ws = (self.w + 1) as usize; // u row stride
         let vs = self.w as usize; // v row stride
         let (u, v, nu_eff) = (&self.u[..], &self.v[..], &self.nu_eff[..]);
@@ -946,29 +1245,12 @@ impl Fvm {
                 // west side of a face is the flux through the east side of the one before
                 let aw = 0.5 * (u[k0 - 1] + u[k0]);
                 let mut fw = aw * tvd(aw, u[k0 - 2], u[k0 - 1], u[k0], u[k0 + 1], true, true);
-                assert!(k0 >= 2 * ws && k0 + len + 2 * ws <= u.len() && kv0 >= 1 && kv0 + len + vs <= v.len() && b0 >= 1 && b0 + len <= nu_eff.len() && out.len() >= k0 + len);
-                for t in 0..len {
-                    let (k, kv, b) = (k0 + t, kv0 + t, b0 + t);
-                    // in range by the check above
-                    unsafe {
-                        let uc = *u.get_unchecked(k);
-                        let ue = *u.get_unchecked(k + 1);
-                        let uw = *u.get_unchecked(k - 1);
-                        let uee = *u.get_unchecked(k + 2);
-                        let un = *u.get_unchecked(k + ws);
-                        let us = *u.get_unchecked(k - ws);
-                        let unn = *u.get_unchecked(k + 2 * ws);
-                        let uss = *u.get_unchecked(k - 2 * ws);
-                        let ae = 0.5 * (uc + ue);
-                        let an = 0.5 * (*v.get_unchecked(kv + vs - 1) + *v.get_unchecked(kv + vs));
-                        let as_ = 0.5 * (*v.get_unchecked(kv - 1) + *v.get_unchecked(kv));
-                        let fe = ae * tvd(ae, uw, uc, ue, uee, true, true);
-                        let fnn = an * tvd(an, us, uc, un, unn, true, true);
-                        let fs = as_ * tvd(as_, uss, us, uc, un, true, true);
-                        let nu = 0.5 * (*nu_eff.get_unchecked(b - 1) + *nu_eff.get_unchecked(b));
-                        *out.get_unchecked_mut(k) = -(fe - fw + fnn - fs) + nu * (ue + uw + un + us - 4.0 * uc);
-                        fw = fe;
-                    }
+                assert!(k0 >= 2 * ws && k0 + len + 2 * ws <= u.len() && kv0 >= 1 && kv0 + len + vs <= v.len() && b0 >= 1 && b0 + len <= nu_eff.len() && out.len() >= k0 + len && k0 % ws + len <= flux.len());
+                // in range by the check above
+                unsafe {
+                    let (pu, pv, pn, po, pf) = (u.as_ptr(), v.as_ptr(), nu_eff.as_ptr(), out.as_mut_ptr(), flux.as_mut_ptr());
+                    let done = u_plain::<WideD>(pu, pv, pn, po, pf, ws, vs, k0, kv0, b0, run.south, 0, len, &mut fw);
+                    u_plain::<f64>(pu, pv, pn, po, pf, ws, vs, k0, kv0, b0, run.south, done, len, &mut fw);
                 }
                 continue;
             }
@@ -1003,7 +1285,7 @@ impl Fvm {
     }
 
     #[inline(never)]
-    fn rhs_v(&self, out: &mut [f64]) {
+    fn rhs_v(&self, out: &mut [f64], flux: &mut [f64]) {
         let ws = (self.w + 1) as usize;
         let vs = self.w as usize;
         let nx = self.nx as usize;
@@ -1015,29 +1297,12 @@ impl Fvm {
             if run.plain {
                 let aw = 0.5 * (u[ku0 - ws] + u[ku0]);
                 let mut fw = aw * tvd(aw, v[k0 - 2], v[k0 - 1], v[k0], v[k0 + 1], true, true);
-                assert!(k0 >= 2 * vs && k0 + len + 2 * vs <= v.len() && ku0 >= ws && ku0 + len + 1 <= u.len() && b0 >= nx && b0 + len <= nu_eff.len() && out.len() >= k0 + len);
-                for t in 0..len {
-                    let (k, ku, b) = (k0 + t, ku0 + t, b0 + t);
-                    // in range by the check above
-                    unsafe {
-                        let vc = *v.get_unchecked(k);
-                        let vn = *v.get_unchecked(k + vs);
-                        let vs_ = *v.get_unchecked(k - vs);
-                        let vnn = *v.get_unchecked(k + 2 * vs);
-                        let vss = *v.get_unchecked(k - 2 * vs);
-                        let ve = *v.get_unchecked(k + 1);
-                        let vw = *v.get_unchecked(k - 1);
-                        let vee = *v.get_unchecked(k + 2);
-                        let an = 0.5 * (vc + vn);
-                        let as_ = 0.5 * (vs_ + vc);
-                        let ae = 0.5 * (*u.get_unchecked(ku + 1 - ws) + *u.get_unchecked(ku + 1));
-                        let fnn = an * tvd(an, vs_, vc, vn, vnn, true, true);
-                        let fs = as_ * tvd(as_, vss, vs_, vc, vn, true, true);
-                        let fe = ae * tvd(ae, vw, vc, ve, vee, true, true);
-                        let nu = 0.5 * (*nu_eff.get_unchecked(b - nx) + *nu_eff.get_unchecked(b));
-                        *out.get_unchecked_mut(k) = -(fe - fw + fnn - fs) + nu * (ve + vw + vn + vs_ - 4.0 * vc);
-                        fw = fe;
-                    }
+                assert!(k0 >= 2 * vs && k0 + len + 2 * vs <= v.len() && ku0 >= ws && ku0 + len + 1 <= u.len() && b0 >= nx && b0 + len <= nu_eff.len() && out.len() >= k0 + len && k0 % vs + len <= flux.len());
+                // in range by the check above
+                unsafe {
+                    let (pu, pv, pn, po, pf) = (u.as_ptr(), v.as_ptr(), nu_eff.as_ptr(), out.as_mut_ptr(), flux.as_mut_ptr());
+                    let done = v_plain::<WideD>(pu, pv, pn, po, pf, ws, vs, nx, k0, ku0, b0, run.south, 0, len, &mut fw);
+                    v_plain::<f64>(pu, pv, pn, po, pf, ws, vs, nx, k0, ku0, b0, run.south, done, len, &mut fw);
                 }
                 continue;
             }
@@ -1077,7 +1342,8 @@ impl Fvm {
     fn apply_precon(&mut self, rmax: f64) {
         if self.precond_kind == 1 || self.mic.is_none() {
             if let Some(m) = self.mg.as_mut() {
-                m.apply(&self.nb, &self.r, rmax, &mut self.q);
+                // the hierarchy was built from these links (build_pressure) and they have not changed since
+                unsafe { m.apply(&self.nb, &self.r, rmax, &mut self.q) };
                 return;
             }
         }
@@ -1124,7 +1390,8 @@ impl Fvm {
         if self.n_fluid == 0 {
             return 0;
         }
-        let mut rmax = residual(n, &self.nb, &self.diag, &self.p, &mut self.r);
+        let nx = self.nx as usize;
+        let mut rmax = residual(n, nx, &self.nb, &self.diag, &self.inner, &self.p, &mut self.r);
         self.last_res = rmax;
         if rmax <= tol {
             return 0;
@@ -1138,20 +1405,33 @@ impl Fvm {
         let mut it = 0;
         while it < self.max_iter {
             it += 1;
-            let dq = apply_a(n, &self.nb, &self.diag, &self.d, &mut self.q);
+            let dq = apply_a(n, nx, &self.nb, &self.diag, &self.inner, &self.d, &mut self.q);
             if dq.abs() < 1e-300 {
                 break;
             }
             let alpha = rho / dq;
-            rmax = 0.0;
-            {
+            rmax = {
                 let (p, r, d, q) = (&mut self.p[..n], &mut self.r[..n], &self.d[..n], &self.q[..n]);
-                for c in 0..n {
+                let (av, mut top) = (WideD::splat(alpha), WideD::splat(0.0));
+                let mut c = 0;
+                while c + WideD::LANES <= n {
+                    // in range by the loop condition and the four slices
+                    unsafe {
+                        (WideD::load(p.as_ptr().add(c)) + av * WideD::load(d.as_ptr().add(c))).store(p.as_mut_ptr().add(c));
+                        let rc = WideD::load(r.as_ptr().add(c)) - av * WideD::load(q.as_ptr().add(c));
+                        rc.store(r.as_mut_ptr().add(c));
+                        top = top.max_of(rc.abs());
+                    }
+                    c += WideD::LANES;
+                }
+                let mut m = top.hmax();
+                for c in c..n {
                     p[c] += alpha * d[c];
                     r[c] -= alpha * q[c];
-                    rmax = rmax.max(r[c].abs());
+                    m = m.max(r[c].abs());
                 }
-            }
+                m
+            };
             self.last_res = rmax;
             if rmax <= tol {
                 break;
@@ -1176,21 +1456,29 @@ impl Fvm {
     /// Project the face velocities onto divergence-free fields with time step dt.
     #[inline(never)]
     fn project(&mut self, dt: f64) {
-        let (nx, ny, w) = (self.nx as usize, self.ny as usize, self.w as usize);
-        let h = HALO as usize;
+        let (nx, n, w) = (self.nx as usize, self.n, self.w as usize);
         // pressure-cell values
         let pk = self.p_kin * self.drive;
         for &c in &self.pres_cells {
             self.p[c as usize] = pk * self.aux[c as usize] as f64;
         }
-        for j in 0..ny {
-            let (ku, kv, row) = ((j + h) * (w + 1) + h, (j + h) * w + h, j * nx);
-            for i in 0..nx {
-                self.r[row + i] = if self.ctype[row + i] == C_FLUID {
-                    -(self.u[ku + i + 1] - self.u[ku + i] + self.v[kv + i + w] - self.v[kv + i]) / dt
-                } else {
-                    0.0
-                };
+        // right-hand side: minus the divergence over dt in the fluid, zero elsewhere
+        self.check_spans();
+        let mut c = 0;
+        for &(s, len) in self.spans.iter().chain(core::iter::once(&(n as u32, 0))) {
+            for x in &mut self.r[c..s as usize] {
+                *x = 0.0;
+            }
+            c = (s + len) as usize;
+        }
+        for &(s, len) in &self.spans {
+            let (c0, end) = (s as usize, (s + len) as usize);
+            let (du, dv) = self.face_offsets(c0 / nx);
+            let (u, v, out) = (self.u.as_ptr(), self.v.as_ptr(), self.r.as_mut_ptr());
+            // in range by check_spans
+            unsafe {
+                let done = div_span::<WideD>(u, v, out, du, dv, w, c0, end, dt);
+                div_span::<f64>(u, v, out, du, dv, w, done, end, dt);
             }
         }
         for &(f, pc) in &self.pres_links {
@@ -1230,14 +1518,10 @@ impl Fvm {
         let mut umax: f64 = 0.0;
         let mut vmax: f64 = 0.0;
         for run in &self.runs_u {
-            for &x in &self.u[run.k as usize..(run.k + run.len) as usize] {
-                umax = umax.max(x.abs());
-            }
+            umax = max_abs(&self.u[run.k as usize..(run.k + run.len) as usize], umax);
         }
         for run in &self.runs_v {
-            for &x in &self.v[run.k as usize..(run.k + run.len) as usize] {
-                vmax = vmax.max(x.abs());
-            }
+            vmax = max_abs(&self.v[run.k as usize..(run.k + run.len) as usize], vmax);
         }
         let uref = self.u_in * self.drive.max(0.05);
         let mut dt = self.cfl / (umax + vmax).max(uref);
@@ -1248,8 +1532,10 @@ impl Fvm {
         // H^n into hu_new / hv_new (hu / hv hold H^(n-1))
         let mut hu = std::mem::take(&mut self.hu_new);
         let mut hv = std::mem::take(&mut self.hv_new);
-        self.rhs_u(&mut hu);
-        self.rhs_v(&mut hv);
+        let mut flux = std::mem::take(&mut self.flux);
+        self.rhs_u(&mut hu, &mut flux);
+        self.rhs_v(&mut hv, &mut flux);
+        self.flux = flux;
         let (c1, c0) = if self.first || self.dt_old <= 0.0 {
             (1.0, 0.0)
         } else {

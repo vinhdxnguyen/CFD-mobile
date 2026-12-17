@@ -15,6 +15,7 @@
 //! A new kernel implements `Kernel` and gets a number in `init`.
 
 mod fvm;
+mod lanes;
 mod lbm;
 mod mg;
 

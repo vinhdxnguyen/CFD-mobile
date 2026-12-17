@@ -364,7 +364,7 @@ GPU and CPU solvers agree to about 4·10⁻⁵ U in velocity and 6·10⁻⁶ in 
 - **Stair-stepped walls.** A cell is solid when its centre is inside the shape. Curved and thin surfaces are resolved only to a cell, and an object needs at least about 20 cells across its length for useful forces. The page warns below 12.
 - **Blockage.** The domain is 2.5 H long, and objects sit close to its edges. Free-slip sides reduce the effect but don't remove it.
 - **Inlet flow rate (LB).** It is a few percent low when the pressure rise across the domain is moderate, and much lower in strongly throttled channels (see Boundary conditions and the FVM comparison). The finite volume inlet is exact.
-- **Speed on the CPU.** Both CPU solvers use one core. In Node on a cloud server core (cylinder scene, 500×200 = 100,000 cells), one domain crossing took about 4 s with LB in WebAssembly SIMD (0.7 ms per step; 14 s without SIMD; 32 s with the JavaScript solver) and about 27 s with FVM (7 ms per step of about 1.6 lattice time units). Memory was 14 MB for LB and 23 MB for FVM. A phone core is slower than that, and no phone was timed. `tools/baseline/` has the numbers before and after the move to one Rust library.
+- **Speed on the CPU.** Both CPU solvers use one core. In Node on a cloud server core (cylinder scene, 500×200 = 100,000 cells), one domain crossing took about 6 s with LB in WebAssembly SIMD (1.0 ms per step; about three times that without SIMD, and about eight times with the JavaScript solver) and about 22 s with FVM (5.7 ms per step of about 1.6 lattice time units). Memory was 14 MB for LB and 23 MB for FVM. The same core gives different times on different days, so compare builds in one session: `tools/compare.js` runs two builds of the kernels side by side on every scene and prints their differences and times. A phone core is slower than that, and no phone was timed. `tools/baseline/` has the numbers before and after the move to one Rust library.
 - **Sketched domains.**
   - No-slip walls on slanted or curved edges are staircases of cells, with the same accuracy as the curved objects. Free-slip is not offered on sketched edges, because specular reflection only works on grid-aligned walls.
   - A fixed-velocity inlet on a slanted or curved edge is a staircase too. The velocity points along the edge's normal, but the cells sit on steps, so expect some noise in vorticity right at such an inlet. Grid-aligned inlets are clean.
@@ -399,8 +399,10 @@ core/src/lib.rs       the library's interface to the page: one case, one field b
 core/src/lbm.rs       lattice Boltzmann kernel (Rust): D2Q9 BGK, Smagorinsky, sponge, boundary cells, forces
 core/src/fvm.rs       finite volume kernel (Rust): MAC grid, projection, AB2, van Leer, boundary conditions, forces
 core/src/mg.rs        aggregation multigrid preconditioner for the pressure solve
+core/src/lanes.rs     one loop body for scalars and for WebAssembly SIMD lanes
 core/build.sh         builds both WebAssembly builds and writes the two js/kernel-wasm files
 tools/bench.js        solver benchmark and regression numbers in Node; tools/baseline/ holds the results before and after
+tools/compare.js      two builds of the kernels side by side on every scene: differences, times, memory
 tools/smoke.js        loads the page in jsdom (needs `npm install jsdom`) and drives it with and without a worker
 .nojekyll             serve the files as they are on GitHub Pages
 ```

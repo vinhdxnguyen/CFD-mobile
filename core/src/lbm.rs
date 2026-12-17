@@ -12,13 +12,14 @@
 //!     stay at rest). A span is "plain" when its cells and all their neighbours
 //!     are inside the grid and not solid; there streaming needs no rules, and
 //!     the loop runs four cells at a time where WebAssembly SIMD is built in.
-//!     All other cells take the general path with the edge and boundary rules;
+//!     All other cells take the general path with the edge and boundary rules,
+//!     and collide in the same batches of four;
 //!   * density and velocity are worked out only when the page asks for them
 //!     (`fill_macro`), not on every step;
 //!   * the links between fluid and objects are listed once per geometry.
 
+use crate::lanes::{Vf, WideF};
 use crate::{Advance, Kernel, P_CS2, P_DRIVE, P_NU, P_SPONGE_TAU, P_UIN};
-use core::ops::{Add, Div, Mul, Sub};
 
 const CX: [i32; 9] = [0, 1, 0, -1, 0, 1, -1, -1, 1];
 const CY: [i32; 9] = [0, 0, 1, 0, -1, 1, 1, -1, -1];
@@ -53,93 +54,6 @@ struct Coef {
     tau0: f32,
     d_tau: f32, // sponge: tau = tau0 + d_tau * weight^2
     smag: f32,  // 18 sqrt(2) Cs^2, 0 for no eddy viscosity
-}
-
-/// The arithmetic the collision needs, for one cell (f32) or four (F4).
-trait Vf: Copy + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self> {
-    const LANES: usize;
-    fn splat(x: f32) -> Self;
-    fn sqrt(self) -> Self;
-    unsafe fn load(p: *const f32) -> Self;
-    unsafe fn store(self, p: *mut f32);
-}
-
-impl Vf for f32 {
-    const LANES: usize = 1;
-    #[inline(always)]
-    fn splat(x: f32) -> f32 {
-        x
-    }
-    #[inline(always)]
-    fn sqrt(self) -> f32 {
-        f32::sqrt(self)
-    }
-    #[inline(always)]
-    unsafe fn load(p: *const f32) -> f32 {
-        *p
-    }
-    #[inline(always)]
-    unsafe fn store(self, p: *mut f32) {
-        *p = self;
-    }
-}
-
-#[cfg(target_feature = "simd128")]
-mod simd {
-    use super::Vf;
-    use core::arch::wasm32::*;
-    use core::ops::{Add, Div, Mul, Sub};
-
-    #[derive(Clone, Copy)]
-    pub struct F4(v128);
-
-    impl Add for F4 {
-        type Output = F4;
-        #[inline(always)]
-        fn add(self, o: F4) -> F4 {
-            F4(f32x4_add(self.0, o.0))
-        }
-    }
-    impl Sub for F4 {
-        type Output = F4;
-        #[inline(always)]
-        fn sub(self, o: F4) -> F4 {
-            F4(f32x4_sub(self.0, o.0))
-        }
-    }
-    impl Mul for F4 {
-        type Output = F4;
-        #[inline(always)]
-        fn mul(self, o: F4) -> F4 {
-            F4(f32x4_mul(self.0, o.0))
-        }
-    }
-    impl Div for F4 {
-        type Output = F4;
-        #[inline(always)]
-        fn div(self, o: F4) -> F4 {
-            F4(f32x4_div(self.0, o.0))
-        }
-    }
-    impl Vf for F4 {
-        const LANES: usize = 4;
-        #[inline(always)]
-        fn splat(x: f32) -> F4 {
-            F4(f32x4_splat(x))
-        }
-        #[inline(always)]
-        fn sqrt(self) -> F4 {
-            F4(f32x4_sqrt(self.0))
-        }
-        #[inline(always)]
-        unsafe fn load(p: *const f32) -> F4 {
-            F4(v128_load(p as *const v128))
-        }
-        #[inline(always)]
-        unsafe fn store(self, p: *mut f32) {
-            v128_store(p as *mut v128, self.0)
-        }
-    }
 }
 
 /// BGK collision of the populations f; sw is the sponge weight of the cell.
@@ -207,6 +121,14 @@ unsafe fn plain_run<V: Vf>(fin: *const f32, fout: *mut f32, sponge: *const f32, 
         c += V::LANES;
     }
     c
+}
+
+/// Pulled populations of up to four fluid cells of a general span.
+struct Batch {
+    f: [[f32; 4]; 9],
+    sw: [f32; 4],
+    cell: [usize; 4],
+    len: usize,
 }
 
 /// Equilibrium populations in double precision, as the page computes them for boundary cells.
@@ -400,31 +322,62 @@ impl Lbm {
             }
         }
         let coef = self.coef;
+        // Fluid cells wait in a batch and collide WideF::LANES at a time.
+        let mut batch = Batch { f: [[0.0; 4]; 9], sw: [0.0; 4], cell: [0; 4], len: 0 };
         for c in start..start + len {
             let m = self.mask[c];
             if m & 1 == 1 {
                 continue;
             }
-            let out = if m != 0 {
-                self.boundary(c, m)
+            if m != 0 {
+                let out = self.boundary(c, m);
+                for i in 0..9 {
+                    self.fb[i * n + c] = out[i];
+                }
+                continue;
+            }
+            let x = c - y * nx;
+            let k = batch.len;
+            batch.f[0][k] = self.fa[c];
+            if x == 0 || x == nx - 1 {
+                for i in 1..9 {
+                    batch.f[i][k] = self.pull_general(c, x as i32, y as i32, i);
+                }
             } else {
-                let x = c - y * nx;
-                let mut f = [self.fa[c]; 9];
-                if x == 0 || x == nx - 1 {
-                    for i in 1..9 {
-                        f[i] = self.pull_general(c, x as i32, y as i32, i);
-                    }
-                } else {
-                    for i in 1..9 {
-                        let s = (c as isize + o[i]) as usize;
-                        // halfway bounce-back: the opposite population of this cell
-                        f[i] = if bb[i] || self.mask[s] & 1 == 1 { self.fa[OPP[i] * n + c] } else { self.fa[dn[i] * n + s] };
+                for i in 1..9 {
+                    let s = (c as isize + o[i]) as usize;
+                    // halfway bounce-back: the opposite population of this cell
+                    batch.f[i][k] = if bb[i] || self.mask[s] & 1 == 1 { self.fa[OPP[i] * n + c] } else { self.fa[dn[i] * n + s] };
+                }
+            }
+            batch.sw[k] = self.aux[2 * n + c];
+            batch.cell[k] = c;
+            batch.len += 1;
+            if batch.len == WideF::LANES {
+                let mut f = [WideF::splat(0.0); 9];
+                for i in 0..9 {
+                    // the rows of the batch hold four values each
+                    f[i] = unsafe { WideF::load(batch.f[i].as_ptr()) };
+                }
+                let out = collide(f, unsafe { WideF::load(batch.sw.as_ptr()) }, &coef);
+                let mut lanes = [0.0f32; 4];
+                for i in 0..9 {
+                    unsafe { out[i].store(lanes.as_mut_ptr()) };
+                    for l in 0..WideF::LANES {
+                        self.fb[i * n + batch.cell[l]] = lanes[l];
                     }
                 }
-                collide::<f32>(f, self.aux[2 * n + c], &coef)
-            };
+                batch.len = 0;
+            }
+        }
+        for l in 0..batch.len {
+            let mut f = [0.0f32; 9];
             for i in 0..9 {
-                self.fb[i * n + c] = out[i];
+                f[i] = batch.f[i][l];
+            }
+            let out = collide::<f32>(f, batch.sw[l], &coef);
+            for i in 0..9 {
+                self.fb[i * n + batch.cell[l]] = out[i];
             }
         }
     }
@@ -446,10 +399,7 @@ impl Lbm {
                     let (fin, fout, sponge) = (self.fa.as_ptr(), self.fb.as_mut_ptr(), self.aux[2 * n..].as_ptr());
                     let end = start + len;
                     unsafe {
-                        #[cfg(target_feature = "simd128")]
-                        let done = plain_run::<simd::F4>(fin, fout, sponge, n, nx, start, end, &coef);
-                        #[cfg(not(target_feature = "simd128"))]
-                        let done = start;
+                        let done = plain_run::<WideF>(fin, fout, sponge, n, nx, start, end, &coef);
                         plain_run::<f32>(fin, fout, sponge, n, nx, done, end, &coef);
                     }
                 }
